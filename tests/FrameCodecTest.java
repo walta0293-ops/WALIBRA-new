@@ -1,0 +1,53 @@
+import com.walibra.local.FrameCodec;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+
+/** Host-side tests for the wire framing. Run: see README-AR.md. */
+public class FrameCodecTest {
+    private static int passed = 0;
+
+    private static void check(String name, boolean ok) {
+        if (!ok) throw new AssertionError("FAILED: " + name);
+        passed++;
+        System.out.println("ok - " + name);
+    }
+
+    public static void main(String[] args) throws Exception {
+        // Arabic diacritized text must survive the round trip byte-exact,
+        // as one connected string (never split per letter).
+        String arabic = "{\"type\":\"scene\",\"text\":\"السَّلَامُ عَلَيْكُمْ، لَا إِلَهَ إِلَّا ٱللَّه ١٢٣٪ Python 3\"}";
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bos);
+        FrameCodec.writeFrame(out, arabic);
+        FrameCodec.writeFrame(out, "{\"type\":\"ping\"}");
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(bos.toByteArray()));
+        check("arabic frame round-trip exact", arabic.equals(FrameCodec.readFrame(in)));
+        check("second frame after first", "{\"type\":\"ping\"}".equals(FrameCodec.readFrame(in)));
+        check("clean EOF returns null", FrameCodec.readFrame(in) == null);
+
+        // Oversized length header must be rejected, not allocated.
+        ByteArrayOutputStream bad = new ByteArrayOutputStream();
+        DataOutputStream bout = new DataOutputStream(bad);
+        bout.writeInt(FrameCodec.MAX_FRAME_BYTES + 1);
+        boolean rejected = false;
+        try {
+            FrameCodec.readFrame(new DataInputStream(new ByteArrayInputStream(bad.toByteArray())));
+        } catch (Exception e) {
+            rejected = true;
+        }
+        check("oversized frame rejected", rejected);
+
+        // Verification number: stable for same inputs, differs with nonce.
+        String a = FrameCodec.verificationNumber("123456", "nonce-a");
+        String b = FrameCodec.verificationNumber("123456", "nonce-a");
+        String c = FrameCodec.verificationNumber("123456", "nonce-b");
+        check("verification number is 4 digits", a.matches("\\d{4}"));
+        check("verification number deterministic", a.equals(b));
+        check("verification number changes with nonce", !a.equals(c));
+
+        System.out.println("ALL " + passed + " TESTS PASSED");
+    }
+}

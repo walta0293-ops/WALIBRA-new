@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Stylised W with wifi arcs, echoing the WALIBRA logo colours. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M22,34 L33,78 L44,50 L54,78 L65,50 L76,78 L87,34 L76,34 L70,60 L60,34 L48,34 L38,60 L32,34 Z"
+        android:fillColor="#E8F4FA"/>
+    <path
+        android:pathData="M38,24 a24,24 0 0,1 32,0"
+        android:strokeWidth="5"
+        android:strokeColor="#19B5D6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"/>
+    <path
+        android:pathData="M45,15 a15,15 0 0,1 18,0"
+        android:strokeWidth="5"
+        android:strokeColor="#19B5D6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"/>
+</vector>
