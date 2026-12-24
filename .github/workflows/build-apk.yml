@@ -1,13 +1,10 @@
 name: Build WALIBRA APK
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,20 +12,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           # The default package list includes the removed "tools" package,
           # which fails with cmdline-tools 16. Install only what build.sh needs.
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
-
       - name: Run all tests
         run: |
           mkdir -p build/test-classes
@@ -38,16 +32,13 @@ jobs:
             echo "Running $test_class"
             java -cp build/test-classes "$test_class"
           done
-
       - name: Build APK
         run: bash build.sh
-
       - name: Verify APK
-        run: ls -lh build/WALIBRA.apk
-
+        run: ls -lh build/WALIBRA-local.apk
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: WALIBRA-APK
-          path: build/WALIBRA.apk
+          path: build/WALIBRA-local.apk
           if-no-files-found: error
