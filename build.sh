@@ -10,6 +10,9 @@ cd "$(dirname "$0")"
 BT="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 OUT=build
+# Clean generated outputs so deleted/renamed classes cannot leak into dex.
+rm -rf "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/res.zip" "$OUT/base.apk" \
+  "$OUT/walibra-unsigned.apk" "$OUT/walibra-aligned.apk"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 
 echo "== compile resources =="
@@ -25,8 +28,8 @@ javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" \
   -d "$OUT/classes" @"$OUT/sources.txt"
 
 echo "== dex =="
-"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
-  $(find "$OUT/classes" -name '*.class')
+mapfile -t CLASS_FILES < <(find "$OUT/classes" -name '*.class')
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "${CLASS_FILES[@]}"
 
 echo "== package =="
 cp "$OUT/base.apk" "$OUT/walibra-unsigned.apk"

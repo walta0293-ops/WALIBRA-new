@@ -79,6 +79,7 @@ public final class MiniPython {
     }
 
     private static void appendError(StringBuilder out, MiniError e) {
+        if (out.length() > MAX_OUTPUT_CHARS - 200) out.setLength(Math.max(0, MAX_OUTPUT_CHARS - 200));
         if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
         if (e.line > 0) {
             out.append("خطأ في السطر ").append(e.line).append(": ").append(e.getMessage()).append('\n');
@@ -119,12 +120,13 @@ public final class MiniPython {
         int callDepth = 0;
         final long deadlineNanos = System.nanoTime() + MAX_TIME_MS * 1000000L;
 
-        void step(int line) {
-            steps++;
+        void step(int line) { step(line, 1); }
+        void step(int line, int cost) {
+            steps += Math.max(1, cost);
             if (steps > MAX_STEPS) {
                 throw new MiniError(line, "تجاوز حد الخطوات المسموح (" + MAX_STEPS + ")، ربما حلقة لا نهائية");
             }
-            if ((steps & 511) == 0 && System.nanoTime() > deadlineNanos) {
+            if ((steps & 255) < Math.max(1, cost) && System.nanoTime() > deadlineNanos) {
                 throw new MiniError(line, "تجاوز حد الوقت المسموح (" + MAX_TIME_MS + " مللي ثانية)");
             }
         }
@@ -196,7 +198,7 @@ public final class MiniPython {
         if (v instanceof Long) return (Long) v;
         if (v instanceof Double) {
             double d = (Double) v;
-            if (d == Math.floor(d) && !Double.isInfinite(d)) return (long) d;
+            if (d == Math.floor(d) && Double.isFinite(d) && d >= -9.223372036854776E18 && d < 9.223372036854776E18) return (long) d;
         }
         throw new MiniError(line, what + " يجب أن يكون عددًا صحيحًا");
     }
@@ -238,8 +240,10 @@ public final class MiniPython {
         }
         if ("*".equals(op) && ((a instanceof String && isNumber(b)) || (b instanceof String && isNumber(a)))) {
             String s = a instanceof String ? (String) a : (String) b;
-            long n = toLong(a instanceof String ? b : a, line, "عدد تكرار النص");
-            if (n <= 0) return "";
+            Object nv = a instanceof String ? b : a;
+            if (nv instanceof Double) throw new MiniError(line, "عدد تكرار النص يجب أن يكون عددًا صحيحًا");
+            long n = toLong(nv, line, "عدد تكرار النص");
+            if (n <= 0 || s.isEmpty()) return "";
             if (n > MAX_STRING_CHARS || s.length() * n > MAX_STRING_CHARS) {
                 throw new MiniError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
             }
@@ -268,12 +272,15 @@ public final class MiniPython {
                     return Math.floorMod(x, y);
                 }
                 if ("**".equals(op)) {
-                    if (y >= 0 && y <= 1000) {
-                        long r = 1;
-                        for (long i = 0; i < y; i++) r = Math.multiplyExact(r, x);
-                        return r;
-                    }
-                    return Math.pow(x, y);
+                    if (x == 0 && y < 0) throw new MiniError(line, "القسمة على صفر");
+                    if (y < 0) return Math.pow(x, y);
+                    if (x == 0) return 0L;
+                    if (x == 1) return 1L;
+                    if (x == -1) return (y % 2 == 0) ? 1L : -1L;
+                    if (y > 63) throw new MiniError(line, "العدد كبير جدًا على هذا المفسر الجزئي");
+                    long r = 1;
+                    for (long i = 0; i < y; i++) r = Math.multiplyExact(r, x);
+                    return r;
                 }
             } catch (ArithmeticException e) {
                 throw new MiniError(line, "العدد كبير جدًا على هذا المفسر الجزئي");
@@ -296,7 +303,7 @@ public final class MiniPython {
             if (y == 0.0) throw new MiniError(line, "القسمة على صفر (باقي القسمة)");
             return x - Math.floor(x / y) * y;
         }
-        if ("**".equals(op)) return Math.pow(x, y);
+        if ("**".equals(op)) { double r = Math.pow(x, y); if (Double.isNaN(r) && !Double.isNaN(x) && !Double.isNaN(y)) throw new MiniError(line, "نتيجة مركبة غير مدعومة"); return r; }
         throw new MiniError(line, "عملية غير مدعومة: " + op);
     }
 
@@ -312,7 +319,11 @@ public final class MiniPython {
     }
 
     private static int compareValues(Object a, Object b, int line) {
-        if (isNumber(a) && isNumber(b)) return Double.compare(toDouble(a), toDouble(b));
+        if (isNumber(a) && isNumber(b)) {
+            boolean aLong = !(a instanceof Double), bLong = !(b instanceof Double);
+            if (aLong && bLong) return Long.compare(toLong(a, line, "العدد"), toLong(b, line, "العدد"));
+            return Double.compare(toDouble(a), toDouble(b));
+        }
         if (a instanceof String && b instanceof String) return ((String) a).compareTo((String) b);
         throw new MiniError(line, "لا يمكن مقارنة " + typeName(a) + " مع " + typeName(b));
     }
@@ -341,6 +352,7 @@ public final class MiniPython {
         final String op; final Expr inner;
         Unary(String op, Expr inner, int line) { super(line); this.op = op; this.inner = inner; }
         Object eval(Interp interp, Env env) {
+            interp.step(line);
             Object v = inner.eval(interp, env);
             if ("not".equals(op)) return !truthy(v);
             if (!isNumber(v)) throw new MiniError(line, "لا يمكن تطبيق " + op + " على " + typeName(v));
@@ -359,6 +371,7 @@ public final class MiniPython {
             super(line); this.op = op; this.left = left; this.right = right;
         }
         Object eval(Interp interp, Env env) {
+            interp.step(line, "**".equals(op) ? 20 : 1);
             if ("and".equals(op)) {
                 Object l = left.eval(interp, env);
                 return truthy(l) ? right.eval(interp, env) : l;
@@ -385,11 +398,14 @@ public final class MiniPython {
         Object eval(Interp interp, Env env) {
             StringBuilder sb = new StringBuilder();
             for (Object p : parts) {
-                sb.append(p instanceof Expr ? format(((Expr) p).eval(interp, env)) : (String) p);
+                interp.step(line);
+                String part = p instanceof Expr ? format(((Expr) p).eval(interp, env)) : (String) p;
+                if (sb.length() + part.length() > MAX_STRING_CHARS) {
+                    throw new MiniError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
+                }
+                sb.append(part);
             }
-            String s = sb.toString();
-            checkStringLength(s, line);
-            return s;
+            return sb.toString();
         }
     }
 
@@ -416,20 +432,24 @@ public final class MiniPython {
                 throw new MiniError(line, "تجاوز حد عمق الاستدعاء (" + MAX_CALL_DEPTH + ")، ربما تكرار ذاتي لا نهائي");
             }
             Env local = new Env(interp.global);
-            for (int i = 0; i < fn.params.size(); i++) {
-                if (i < args.size()) {
-                    local.vars.put(fn.params.get(i), args.get(i).eval(interp, env));
-                } else if (fn.defaults.get(i) != null) {
-                    local.vars.put(fn.params.get(i), fn.defaults.get(i).eval(interp, interp.global));
-                } else {
-                    throw new MiniError(line, "ينقص وسيط «" + fn.params.get(i) + "» عند استدعاء «" + name + "»");
-                }
-            }
             interp.callDepth++;
             try {
+                for (int i = 0; i < fn.params.size(); i++) {
+                    if (i < args.size()) {
+                        local.vars.put(fn.params.get(i), args.get(i).eval(interp, env));
+                    } else if (fn.defaults.get(i) != null) {
+                        local.vars.put(fn.params.get(i), fn.defaults.get(i).eval(interp, interp.global));
+                    } else {
+                        throw new MiniError(line, "ينقص وسيط «" + fn.params.get(i) + "» عند استدعاء «" + name + "»");
+                    }
+                }
                 for (Stmt s : fn.body) s.exec(interp, local);
             } catch (ReturnSignal r) {
                 return r.value;
+            } catch (BreakSignal b) {
+                throw new MiniError(b.line, "لا يمكن استخدام break خارج حلقة داخل الدالة");
+            } catch (ContinueSignal c) {
+                throw new MiniError(c.line, "لا يمكن استخدام continue خارج حلقة داخل الدالة");
             } finally {
                 interp.callDepth--;
             }
@@ -441,13 +461,12 @@ public final class MiniPython {
             for (Expr a : args) vals.add(a.eval(interp, env));
 
             if ("print".equals(name)) {
-                StringBuilder sb = new StringBuilder();
                 for (int i = 0; i < vals.size(); i++) {
-                    if (i > 0) sb.append(' ');
-                    sb.append(format(vals.get(i)));
+                    interp.step(line);
+                    if (i > 0) interp.write(" ", line);
+                    interp.write(format(vals.get(i)), line);
                 }
-                sb.append('\n');
-                interp.write(sb.toString(), line);
+                interp.write("\n", line);
                 return null;
             }
             if ("input".equals(name)) {
@@ -458,7 +477,7 @@ public final class MiniPython {
             }
             if ("len".equals(name)) {
                 need(vals, 1);
-                if (vals.get(0) instanceof String) return (long) ((String) vals.get(0)).length();
+                if (vals.get(0) instanceof String) { String str = (String) vals.get(0); return (long) str.codePointCount(0, str.length()); }
                 throw new MiniError(line, "len() تعمل على النصوص فقط في هذا المفسر الجزئي");
             }
             if ("str".equals(name)) {
@@ -479,10 +498,16 @@ public final class MiniPython {
                 if (v instanceof String) {
                     try { return Long.parseLong(((String) v).trim()); }
                     catch (NumberFormatException e) {
-                        throw new MiniError(line, "لا يمكن تحويل النص «" + v + "» إلى عدد صحيح");
+                        String shown = ((String) v).length() > 40 ? ((String) v).substring(0, 40) + "…" : (String) v; throw new MiniError(line, "لا يمكن تحويل النص «" + shown + "» إلى عدد صحيح");
                     }
                 }
-                if (isNumber(v)) return (long) toDouble(v);
+                if (isNumber(v)) {
+                    double d = toDouble(v);
+                    if (!Double.isFinite(d) || d >= 9.223372036854776E18 || d < -9.223372036854776E18) {
+                        throw new MiniError(line, "العدد خارج نطاق الأعداد الصحيحة المدعومة");
+                    }
+                    return (long) d;
+                }
                 throw new MiniError(line, "لا يمكن تحويل " + typeName(v) + " إلى عدد صحيح");
             }
             if ("float".equals(name)) {
@@ -502,24 +527,34 @@ public final class MiniPython {
                 Object v = vals.get(0);
                 if (!isNumber(v)) throw new MiniError(line, "abs() تعمل على الأعداد فقط");
                 if (v instanceof Double) return Math.abs((Double) v);
-                return Math.abs(toLong(v, line, "العدد"));
+                long lv = toLong(v, line, "العدد"); if (lv == Long.MIN_VALUE) throw new MiniError(line, "العدد كبير جدًا"); return Math.abs(lv);
             }
             if ("round".equals(name)) {
                 if (vals.size() < 1 || vals.size() > 2 || !isNumber(vals.get(0))) {
                     throw new MiniError(line, "round() تأخذ عددًا وعدد خانات اختياريًا");
                 }
                 double d = toDouble(vals.get(0));
-                if (vals.size() == 1) return Math.round(d);
-                long digits = toLong(vals.get(1), line, "عدد الخانات");
+                if (vals.size() == 1) return (long) Math.rint(d);
+                long digits = Math.max(-15, Math.min(15, toLong(vals.get(1), line, "عدد الخانات")));
                 double factor = Math.pow(10, digits);
-                return Math.round(d * factor) / factor;
+                return Math.rint(d * factor) / factor;
             }
             if ("min".equals(name) || "max".equals(name)) {
                 if (vals.isEmpty()) throw new MiniError(line, name + "() تحتاج وسيطًا واحدًا على الأقل");
-                Object best = vals.get(0);
-                for (int i = 1; i < vals.size(); i++) {
-                    int c = compareValues(vals.get(i), best, line);
-                    if (("min".equals(name) && c < 0) || ("max".equals(name) && c > 0)) best = vals.get(i);
+                List<Object> items = vals;
+                if (vals.size() == 1) {
+                    if (!(vals.get(0) instanceof String)) throw new MiniError(line, name + "() بوسيط واحد تعمل على النصوص فقط هنا");
+                    String str = (String) vals.get(0);
+                    if (str.isEmpty()) throw new MiniError(line, name + "() على نص فارغ");
+                    List<Object> cpItems = new ArrayList<Object>();
+                    str.codePoints().forEach(cp -> cpItems.add(new String(Character.toChars(cp))));
+                    items = cpItems;
+                }
+                Object best = items.get(0);
+                for (int i = 1; i < items.size(); i++) {
+                    interp.step(line, 1 + (items.get(i) instanceof String ? ((String) items.get(i)).length() / 100 : 0));
+                    int c = compareValues(items.get(i), best, line);
+                    if (("min".equals(name) && c < 0) || ("max".equals(name) && c > 0)) best = items.get(i);
                 }
                 return best;
             }
@@ -626,46 +661,56 @@ public final class MiniPython {
             super(line); this.varName = varName; this.iterable = iterable; this.body = body;
         }
         void exec(Interp interp, Env env) {
-            List<Object> items = new ArrayList<Object>();
+            int iterations = 0;
             if (iterable instanceof Call && "range".equals(((Call) iterable).name)
                     && !interp.functions.containsKey("range")) {
                 List<Expr> a = ((Call) iterable).args;
                 if (a.size() < 1 || a.size() > 3) {
                     throw new MiniError(line, "range() تأخذ من وسيط إلى ثلاثة وسائط");
                 }
-                long start = a.size() == 1 ? 0 : toLong(a.get(0).eval(interp, env), line, "بداية range");
-                long stop = toLong(a.get(a.size() == 1 ? 0 : 1).eval(interp, env), line, "نهاية range");
-                long step = a.size() == 3 ? toLong(a.get(2).eval(interp, env), line, "خطوة range") : 1;
+                long start = a.size() == 1 ? 0 : strictLong(a.get(0).eval(interp, env));
+                long stop = strictLong(a.get(a.size() == 1 ? 0 : 1).eval(interp, env));
+                long step = a.size() == 3 ? strictLong(a.get(2).eval(interp, env)) : 1;
                 if (step == 0) throw new MiniError(line, "خطوة range لا يمكن أن تكون صفرًا");
-                for (long i = start; step > 0 ? i < stop : i > stop; i += step) {
-                    items.add(i);
-                    if (items.size() > MAX_LOOP_ITERATIONS) {
+                long i = start;
+                while (step > 0 ? i < stop : i > stop) {
+                    if (++iterations > MAX_LOOP_ITERATIONS) {
                         throw new MiniError(line, "تجاوز حد تكرار الحلقة المسموح (" + MAX_LOOP_ITERATIONS + " مرة)");
                     }
+                    interp.step(line);
+                    env.vars.put(varName, i);
+                    try {
+                        for (Stmt s : body) s.exec(interp, env);
+                    } catch (BreakSignal b) { return; }
+                      catch (ContinueSignal c) { /* next */ }
+                    if (step > 0 && i > Long.MAX_VALUE - step) break;
+                    if (step < 0 && i < Long.MIN_VALUE - step) break;
+                    i += step;
                 }
-            } else {
-                Object v = iterable.eval(interp, env);
-                if (v instanceof String) {
-                    String s = (String) v;
-                    if (s.length() > MAX_LOOP_ITERATIONS) {
-                        throw new MiniError(line, "تجاوز حد تكرار الحلقة المسموح (" + MAX_LOOP_ITERATIONS + " مرة)");
-                    }
-                    for (int i = 0; i < s.length(); i++) items.add(s.substring(i, i + 1));
-                } else {
-                    throw new MiniError(line, "حلقة for تدعم range(...) والنصوص فقط في هذا المفسر الجزئي");
-                }
+                return;
             }
-            for (Object item : items) {
+            Object v = iterable.eval(interp, env);
+            if (!(v instanceof String)) {
+                throw new MiniError(line, "حلقة for تدعم range(...) والنصوص فقط في هذا المفسر الجزئي");
+            }
+            String str = (String) v;
+            for (int off = 0; off < str.length(); ) {
+                int cp = str.codePointAt(off);
+                off += Character.charCount(cp);
+                if (++iterations > MAX_LOOP_ITERATIONS) {
+                    throw new MiniError(line, "تجاوز حد تكرار الحلقة المسموح (" + MAX_LOOP_ITERATIONS + " مرة)");
+                }
                 interp.step(line);
-                env.vars.put(varName, item);
+                env.vars.put(varName, new String(Character.toChars(cp)));
                 try {
                     for (Stmt s : body) s.exec(interp, env);
-                } catch (BreakSignal b) {
-                    return;
-                } catch (ContinueSignal c) {
-                    // next item
-                }
+                } catch (BreakSignal b) { return; }
+                  catch (ContinueSignal c) { /* next */ }
             }
+        }
+        private long strictLong(Object v) {
+            if (v instanceof Double) throw new MiniError(line, "وسائط range يجب أن تكون أعدادًا صحيحة");
+            return toLong(v, line, "وسيط range");
         }
     }
 

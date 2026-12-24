@@ -48,6 +48,26 @@ public class FrameCodecTest {
         check("verification number deterministic", a.equals(b));
         check("verification number changes with nonce", !a.equals(c));
 
+        
+        // Partial header is an error, not clean EOF.
+        boolean partialThrew = false;
+        try { FrameCodec.readFrame(new DataInputStream(new ByteArrayInputStream(new byte[]{0, 0}))); }
+        catch (Exception e) { partialThrew = true; }
+        check("partial header rejected", partialThrew);
+        // Invalid UTF-8 rejected.
+        ByteArrayOutputStream inv = new ByteArrayOutputStream();
+        DataOutputStream iout = new DataOutputStream(inv);
+        iout.writeInt(2); iout.write(new byte[]{(byte) 0xC3, 0x28});
+        boolean utfThrew = false;
+        try { FrameCodec.readFrame(new DataInputStream(new ByteArrayInputStream(inv.toByteArray()))); }
+        catch (Exception e) { utfThrew = true; }
+        check("invalid utf8 rejected", utfThrew);
+        // Verification digits stay ASCII under an Arabic locale.
+        java.util.Locale prev = java.util.Locale.getDefault();
+        java.util.Locale.setDefault(new java.util.Locale("ar", "EG"));
+        String vn = FrameCodec.verificationNumber("123456", "nonce-a");
+        java.util.Locale.setDefault(prev);
+        check("verification ascii digits", vn.matches("[0-9]{4}"));
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

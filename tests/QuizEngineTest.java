@@ -242,6 +242,23 @@ public class QuizEngineTest {
         }
         check("import error names the line number", lineNumberInMessage);
 
+        
+        // Invalid team must not consume award or reveal.
+        QuizEngine guard = sample();
+        boolean guardThrew = false;
+        try { guard.answerForTeam(" ", guard.current().getCorrectIndex()); }
+        catch (RuntimeException e) { guardThrew = true; }
+        check("blank team rejected without consuming award",
+                guardThrew && !guard.isCurrentAwarded() && !guard.isRevealed()
+                        && guard.awardCurrentQuestionTo("Red") > 0);
+        // shuffleOptions preserves progress and award.
+        QuizEngine sh = sample();
+        sh.awardCurrentQuestionTo("Red"); sh.next();
+        sh.shuffleOptions(7);
+        check("shuffleOptions preserves index/award",
+                sh.getCurrentIndex() == 1 && sh.isCurrentAwarded() == false);
+        sh.previous();
+        check("shuffleOptions no double award", sh.awardCurrentQuestionTo("Red") == 0);
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) {

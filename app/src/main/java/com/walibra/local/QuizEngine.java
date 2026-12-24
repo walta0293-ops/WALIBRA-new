@@ -61,8 +61,9 @@ public final class QuizEngine {
             if (options == null || options.size() < 2 || options.size() > 4) {
                 throw new IllegalArgumentException("question must have 2 to 4 options");
             }
-            List<String> copy = new ArrayList<String>(options.size());
+            List<String> copy = new ArrayList<String>(4);
             for (String option : options) {
+                if (copy.size() >= 4) throw new IllegalArgumentException("question must have 2 to 4 options");
                 if (option == null || option.trim().isEmpty()) {
                     throw new IllegalArgumentException("option must not be blank");
                 }
@@ -72,7 +73,7 @@ public final class QuizEngine {
                 throw new IllegalArgumentException(
                         "correctIndex out of range: " + correctIndex);
             }
-            if (points <= 0) {
+            if (points <= 0 || points > 100000) {
                 throw new IllegalArgumentException("points must be positive: " + points);
             }
             this.text = text;
@@ -142,7 +143,12 @@ public final class QuizEngine {
 
     public void addQuestions(List<Question> toAdd) {
         if (toAdd == null) throw new IllegalArgumentException("questions == null");
-        for (Question q : toAdd) addQuestion(q);
+        List<Question> copy = new ArrayList<Question>();
+        for (Question q : toAdd) {
+            if (q == null) throw new IllegalArgumentException("question == null");
+            copy.add(q);
+        }
+        for (Question q : copy) addQuestion(q);
     }
 
     public void clearQuestions() {
@@ -150,6 +156,7 @@ public final class QuizEngine {
         revealed.clear();
         awarded.clear();
         currentIndex = -1;
+        resetTimer();
     }
 
     public int size() { return questions.size(); }
@@ -248,7 +255,7 @@ public final class QuizEngine {
     public boolean isTimerRunning() { return timerRunning; }
     public boolean isTimeUp() { return timerDurationSeconds > 0 && remainingSeconds <= 0; }
 
-    public void startTimer() { if (timerDurationSeconds > 0) timerRunning = true; }
+    public void startTimer() { if (timerDurationSeconds > 0 && remainingSeconds > 0) timerRunning = true; }
     public void pauseTimer() { timerRunning = false; }
 
     /** يعيد العدّاد إلى مدته الكاملة ويوقفه. يُستدعى تلقائيًا عند التنقّل. */
@@ -276,16 +283,17 @@ public final class QuizEngine {
         if (name == null || name.trim().isEmpty()) {
             throw new IllegalArgumentException("team name must not be blank");
         }
-        Team team = teams.get(name);
+        String key = name.trim();
+        Team team = teams.get(key);
         if (team == null) {
-            team = new Team(name);
-            teams.put(name, team);
+            team = new Team(key);
+            teams.put(key, team);
         }
         return team;
     }
 
-    public boolean removeTeam(String name) { return teams.remove(name) != null; }
-    public Team getTeam(String name) { return teams.get(name); }
+    public boolean removeTeam(String name) { return name != null && teams.remove(name.trim()) != null; }
+    public Team getTeam(String name) { return name == null ? null : teams.get(name.trim()); }
     public List<Team> getTeams() {
         return Collections.unmodifiableList(new ArrayList<Team>(teams.values()));
     }
@@ -293,7 +301,7 @@ public final class QuizEngine {
     /** يضيف نقاطًا (قد تكون سالبة للخصم)؛ ينشئ الفريق إن لم يوجد. يعيد المجموع الجديد. */
     public int addPoints(String teamName, int delta) {
         Team team = addTeam(teamName);
-        team.score += delta;
+        team.score = Math.addExact(team.score, delta);
         return team.score;
     }
 
@@ -309,8 +317,10 @@ public final class QuizEngine {
      */
     public int awardCurrentQuestionTo(String teamName) {
         Question q = requireCurrent();
-        if (!awarded.add(currentIndex)) return 0;
+        addTeam(teamName); // validate before consuming the award
+        if (awarded.contains(currentIndex)) return 0;
         addPoints(teamName, q.getPoints());
+        awarded.add(currentIndex);
         return q.getPoints();
     }
 
@@ -324,8 +334,8 @@ public final class QuizEngine {
      */
     public boolean answerForTeam(String teamName, int choiceIndex) {
         if (!checkAnswer(choiceIndex)) return false;
+        awardCurrentQuestionTo(teamName); // validates team before reveal
         revealAnswer();
-        awardCurrentQuestionTo(teamName);
         return true;
     }
 
@@ -380,7 +390,8 @@ public final class QuizEngine {
             questions.set(i, new Question(q.getText(), options,
                     newCorrect, q.getHint(), q.getPoints()));
         }
-        afterShuffle();
+        // Question order unchanged: keep index/revealed/awarded, reset timer only.
+        resetTimer();
     }
 
     /** يخلط الأسئلة والخيارات معًا ببذرة واحدة. */
@@ -434,11 +445,14 @@ public final class QuizEngine {
      */
     public static List<Question> parseQuestions(String text) {
         if (text == null) throw new IllegalArgumentException("text == null");
+        if (text.length() > 1000000) throw new IllegalArgumentException("import text too large");
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
         List<Question> result = new ArrayList<Question>();
         String[] lines = text.split("\r\n|\r|\n", -1);
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            if (result.size() >= 1000) throw new IllegalArgumentException("too many questions");
             try {
                 // نحلّل السطر كما هو (دون قصّ) حتى تبقى مسافات الحقول محفوظة.
                 result.add(parseLine(lines[i]));
@@ -525,6 +539,8 @@ public final class QuizEngine {
                         throw new IllegalArgumentException(
                                 "unknown escape sequence: \\" + next);
                 }
+            } else if (c == '\\') {
+                throw new IllegalArgumentException("incomplete escape sequence at end of field");
             } else if (c == '|') {
                 fields.add(current.toString());
                 current.setLength(0);

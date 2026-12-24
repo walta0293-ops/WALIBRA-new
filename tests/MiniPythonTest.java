@@ -167,6 +167,15 @@ public class MiniPythonTest {
         expectContains("huge string repeat blocked", "print('x' * 100000)", "حد طول النص");
         expectContains("huge range blocked", "for i in range(100000):\n    pass", "حد تكرار الحلقة");
 
+        
+        expectContains("huge print args bounded", "s='x'*10000\nprint(" + "s,".repeat(2000) + "s)", "تجاوز حد المخرجات");
+        expectContains("default recursion depth", "def f(x=f()):\n    return x\nprint(f())", "عمق الاستدعاء");
+        expectContains("break does not leak from function", "for i in range(3):\n    def f():\n        break\n    f()\n    print(i)\nprint('after')", "break");
+        expect("range break immediate", "for i in range(100000):\n    break\nprint('done')", "done\n");
+        expect("emoji len codepoint", "print(len('😀'))", "1\n");
+        expect("round half even", "print(round(0.5), round(2.5))", "0 2\n");
+        expectContains("pow overflow consistent", "print(2 ** 1001)", "كبير");
+        expect("min single string", "print(min('cab'))", "a\n");
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
