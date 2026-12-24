@@ -30,12 +30,16 @@ import java.util.List;
  * <p>The decoder ({@link #decodeMatrix(boolean[][])},
  * {@link #decodeGrayscale(int[][])}) reads codes produced by this
  * encoder, including Reed-Solomon error correction, and tolerates
- * 90-degree rotations. The grayscale entry point is a basic detector:
- * it thresholds the image (Otsu), takes the bounding box of dark
- * pixels, and samples the module grid. It therefore needs the whole
- * code in frame, roughly axis-aligned, with no other dark objects in
- * view; it does <em>not</em> do perspective correction, so for a live
- * camera preview a real scanner library would still be more robust.
+ * 90-degree rotations. The grayscale entry point thresholds the image
+ * (Otsu, with a local adaptive threshold as fallback for uneven
+ * light), locates the three finder patterns by their 1:1:3:1:1 run
+ * ratio, refines the fourth corner from the alignment pattern when
+ * present, and samples the module grid through a perspective
+ * homography — so a code photographed at an angle, rotated in the
+ * plane, or off-centre among other dark objects still decodes. The
+ * old axis-aligned bounding-box sampler remains as a fallback. It is
+ * still not a full scanner library: the whole code (with quiet zone)
+ * must be in frame and reasonably sharp.
  *
  * <p>Pure Java (no Android APIs) so it can be unit-tested on the host JVM.
  */
@@ -737,10 +741,11 @@ public final class QrCodec {
     }
 
     /**
-     * Basic grayscale detector: Otsu threshold, dark-pixel bounding box,
-     * module sampling, then {@link #decodeMatrix(boolean[][])}. Needs
-     * the whole code in frame, roughly axis-aligned, on a light
-     * background with no other dark objects. Luminance is 0-255,
+     * Grayscale camera detector with perspective correction: threshold,
+     * finder-pattern detection, homography grid sampling, then
+     * {@link #decodeMatrix(boolean[][])}. The code may be rotated,
+     * tilted (perspective-distorted) and off-centre; the whole code
+     * with its quiet zone must be in frame. Luminance is 0-255,
      * {@code image[y][x]}.
      */
     public static String decodeGrayscale(int[][] image) {
@@ -777,14 +782,79 @@ public final class QrCodec {
                 dark[y][x] = luminance[y * width + x] <= threshold;
             }
         }
-        return decodeBinary(dark);
+        try {
+            return decodeBinary(dark);
+        } catch (IllegalArgumentException first) {
+            // Uneven light defeats a global threshold: retry with a
+            // local adaptive threshold, then with inverted polarity.
+            try {
+                return decodeBinary(adaptiveThreshold(luminance, width, height));
+            } catch (IllegalArgumentException second) {
+                boolean[][] inverted = new boolean[height][width];
+                for (int y = 0; y < height; y++) {
+                    for (int x = 0; x < width; x++) inverted[y][x] = !dark[y][x];
+                }
+                try {
+                    return decodeBinary(inverted);
+                } catch (IllegalArgumentException third) {
+                    throw first;
+                }
+            }
+        }
     }
 
-    /** Decodes a thresholded image ({@code dark[y][x]}, true = dark pixel). */
+    /** Local-mean adaptive threshold (integral image), for uneven light. */
+    private static boolean[][] adaptiveThreshold(int[] luminance, int width, int height) {
+        long[] integral = new long[(width + 1) * (height + 1)];
+        for (int y = 0; y < height; y++) {
+            long rowSum = 0;
+            for (int x = 0; x < width; x++) {
+                rowSum += luminance[y * width + x];
+                integral[(y + 1) * (width + 1) + x + 1] =
+                        integral[y * (width + 1) + x + 1] + rowSum;
+            }
+        }
+        int radius = Math.max(8, Math.min(width, height) / 16);
+        boolean[][] dark = new boolean[height][width];
+        for (int y = 0; y < height; y++) {
+            int y0 = Math.max(0, y - radius), y1 = Math.min(height, y + radius + 1);
+            for (int x = 0; x < width; x++) {
+                int x0 = Math.max(0, x - radius), x1 = Math.min(width, x + radius + 1);
+                long sum = integral[y1 * (width + 1) + x1] - integral[y0 * (width + 1) + x1]
+                        - integral[y1 * (width + 1) + x0] + integral[y0 * (width + 1) + x0];
+                double mean = (double) sum / ((x1 - x0) * (y1 - y0));
+                dark[y][x] = luminance[y * width + x] < mean - 10;
+            }
+        }
+        return dark;
+    }
+
+    /**
+     * Decodes a thresholded image ({@code dark[y][x]}, true = dark pixel).
+     * Tries perspective-corrected finder detection first (rotated /
+     * tilted codes), then the axis-aligned bounding-box sampler.
+     */
     public static String decodeBinary(boolean[][] dark) {
         if (dark == null || dark.length == 0 || dark[0] == null || dark[0].length == 0) {
             throw new IllegalArgumentException("image required");
         }
+        int height = dark.length;
+        int width = dark[0].length;
+        for (int y = 0; y < height; y++) {
+            if (dark[y] == null || dark[y].length != width) {
+                throw new IllegalArgumentException("image rows must all have the same width");
+            }
+        }
+        try {
+            return decodePerspective(dark);
+        } catch (IllegalArgumentException perspectiveFailure) {
+            return decodeAxisAligned(dark, perspectiveFailure);
+        }
+    }
+
+    /** Original bounding-box sampler; needs a roughly axis-aligned code. */
+    private static String decodeAxisAligned(boolean[][] dark,
+                                            IllegalArgumentException perspectiveFailure) {
         int height = dark.length;
         int width = dark[0].length;
         int minX = width, minY = height, maxX = -1, maxY = -1;
@@ -829,6 +899,588 @@ public final class QrCodec {
             }
         }
         throw new IllegalArgumentException("no QR code found in image", failure);
+    }
+
+    // ------------------------------------------------------------------
+    // Perspective-corrected detection (finder patterns + homography)
+    // ------------------------------------------------------------------
+
+    /** A located finder (or alignment) pattern centre, in image pixels. */
+    private static final class Finder {
+        double x, y;          // centre
+        double moduleX;       // module size measured horizontally
+        double moduleY;       // module size measured vertically
+        int count;            // scan rows that confirmed this centre
+        double quality;       // alignment-pattern ratio error (lower is better)
+        Finder(double x, double y, double moduleX, double moduleY) {
+            this.x = x; this.y = y; this.moduleX = moduleX; this.moduleY = moduleY;
+            this.count = 1;
+        }
+        double module() { return (moduleX + moduleY) / 2; }
+    }
+
+    /**
+     * Finds the three finder patterns, orders them (top-left is the
+     * right-angle corner), estimates the version from finder spacing,
+     * builds a module-to-image homography (fourth point from the
+     * alignment pattern when found, else extrapolated), samples the
+     * grid through it and decodes. Several dimension / fourth-point
+     * hypotheses are scored against the known function patterns and
+     * tried best-first; Reed-Solomon then repairs sampling noise.
+     */
+    private static String decodePerspective(boolean[][] dark) {
+        List<Finder> finders = findFinders(dark);
+        if (finders.size() < 3) {
+            throw new IllegalArgumentException(
+                    "fewer than three finder patterns found (" + finders.size() + ")");
+        }
+        finders.sort(Comparator.comparingInt((Finder f) -> -f.count));
+        int limit = Math.min(finders.size(), 9);
+        List<Object[]> candidates = new ArrayList<>(); // {score, matrix}
+        triples:
+        for (int i = 0; i < limit; i++) {
+            for (int j = i + 1; j < limit; j++) {
+                for (int k = j + 1; k < limit; k++) {
+                    collectPerspectiveCandidates(dark, finders.get(i), finders.get(j),
+                            finders.get(k), candidates);
+                    boolean perfect = false;
+                    for (Object[] cand : candidates) {
+                        if ((Double) cand[0] >= 0.99) perfect = true;
+                    }
+                    if (perfect) break triples;
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(c -> -((Double) c[0])));
+        IllegalArgumentException failure = null;
+        int tried = 0;
+        for (Object[] candidate : candidates) {
+            if ((Double) candidate[0] < 0.82 || tried >= 24) break;
+            tried++;
+            try {
+                return decodeMatrix((boolean[][]) candidate[1]);
+            } catch (IllegalArgumentException e) {
+                if (failure == null) failure = e;
+            }
+        }
+        throw new IllegalArgumentException("no perspective QR code decoded", failure);
+    }
+
+    /** All dimension / fourth-point hypotheses for one finder triple. */
+    private static void collectPerspectiveCandidates(boolean[][] dark, Finder a, Finder b,
+                                                     Finder c, List<Object[]> out) {
+        // The hypotenuse joins top-right and bottom-left; opposite is top-left.
+        double dab = dist2(a, b), dbc = dist2(b, c), dca = dist2(c, a);
+        Finder tl, p, q;
+        if (dab >= dbc && dab >= dca) { tl = c; p = a; q = b; }
+        else if (dbc >= dab && dbc >= dca) { tl = a; p = b; q = c; }
+        else { tl = b; p = c; q = a; }
+        // In image coordinates (y down) TL->TR x TL->BL must be positive
+        // for a non-mirrored code, whatever its in-plane rotation.
+        double cross = (p.x - tl.x) * (q.y - tl.y) - (p.y - tl.y) * (q.x - tl.x);
+        Finder tr = cross > 0 ? p : q;
+        Finder bl = cross > 0 ? q : p;
+        if (Math.abs(cross) < 1) return;
+        // Right angle at TL, roughly equal legs (perspective allows slack).
+        double legTop = Math.sqrt(dist2(tl, tr)), legLeft = Math.sqrt(dist2(tl, bl));
+        if (legTop < 14 || legLeft < 14) return;
+        double legRatio = legTop / legLeft;
+        if (legRatio < 0.45 || legRatio > 2.2) return;
+        double cos = ((tr.x - tl.x) * (bl.x - tl.x) + (tr.y - tl.y) * (bl.y - tl.y))
+                / (legTop * legLeft);
+        if (cos < -0.55 || cos > 0.55) return;
+
+        // Dimension estimates from each leg, using the module size
+        // projected along that leg (foreshortening-aware).
+        java.util.TreeSet<Integer> sizes = new java.util.TreeSet<>();
+        addSizeHypotheses(sizes, legTop / projectedModule(tl, tr) + 7);
+        addSizeHypotheses(sizes, legLeft / projectedModule(tl, bl) + 7);
+        // Alignment-pattern search once per triple (predicted from the
+        // median size): under strong perspective the affine prediction
+        // can be several modules off, so search wide and keep several
+        // distinct candidates as separate homography hypotheses; the
+        // function-pattern score sorts the true one to the top.
+        List<Finder> alignments = new ArrayList<>();
+        int medianSize = new ArrayList<>(sizes).get(sizes.size() / 2);
+        if (medianSize >= 25) {
+            double[][] src0 = {{3.5, 3.5}, {medianSize - 3.5, 3.5}, {3.5, medianSize - 3.5}};
+            double[][] dst0 = {{tl.x, tl.y}, {tr.x, tr.y}, {bl.x, bl.y}};
+            double alignModule0 = medianSize - 6.5;
+            double[] predicted = predictFourth(src0, dst0, alignModule0, alignModule0);
+            double moduleHint = (tl.module() + tr.module() + bl.module()) / 3;
+            double radius = Math.max(moduleHint * 7,
+                    Math.min(legTop, legLeft) * 0.28);
+            alignments = findAlignments(dark, predicted[0], predicted[1], radius,
+                    (tr.x - tl.x) / legTop, (tr.y - tl.y) / legTop,
+                    (bl.x - tl.x) / legLeft, (bl.y - tl.y) / legLeft,
+                    legTop / (medianSize - 7), legLeft / (medianSize - 7));
+        }
+        for (int size : sizes) {
+            int version = (size - 17) / 4;
+            double[][] src = {{3.5, 3.5}, {size - 3.5, 3.5}, {3.5, size - 3.5}};
+            double[][] dst = {{tl.x, tl.y}, {tr.x, tr.y}, {bl.x, bl.y}};
+            double best = 0;
+            if (version >= 2) {
+                double alignModule = size - 6.5; // centre of last alignment pattern
+                for (Finder align : alignments) {
+                    best = Math.max(best, addSampled(dark, size, version,
+                            new double[][]{src[0], src[1], src[2], {alignModule, alignModule}},
+                            new double[][]{dst[0], dst[1], dst[2], {align.x, align.y}}, out));
+                }
+            }
+            // Fourth finder corner by parallelogram, plus diagonal scale
+            // variants that mimic perspective foreshortening.
+            double brx = tr.x + bl.x - tl.x, bry = tr.y + bl.y - tl.y;
+            for (double scale : new double[]{1.0, 0.94, 1.06, 0.88, 1.12}) {
+                double fx = tl.x + (brx - tl.x) * scale;
+                double fy = tl.y + (bry - tl.y) * scale;
+                best = Math.max(best, addSampled(dark, size, version,
+                        new double[][]{src[0], src[1], src[2], {size - 3.5, size - 3.5}},
+                        new double[][]{dst[0], dst[1], dst[2], {fx, fy}}, out));
+            }
+            // Last resort (version 1 has no alignment pattern; or the
+            // alignment search missed): scan a grid of fourth corners
+            // offset along both leg directions. The true corner under
+            // perspective is displaced mostly along one leg, which
+            // diagonal scaling alone cannot reach.
+            if (best < 0.92 || version == 1) {
+                double moduleHint = (tl.module() + tr.module() + bl.module()) / 3;
+                double topUx = (tr.x - tl.x) / legTop, topUy = (tr.y - tl.y) / legTop;
+                double leftUx = (bl.x - tl.x) / legLeft, leftUy = (bl.y - tl.y) / legLeft;
+                double step = version == 1 ? 1.5 : 2.0;
+                double bestFx = brx, bestFy = bry, bestGrid = best;
+                for (double i = -6; i <= 6; i += step) {
+                    for (double j = -6; j <= 6; j += step) {
+                        if (i == 0 && j == 0) continue;
+                        double fx = brx + (i * topUx + j * leftUx) * moduleHint;
+                        double fy = bry + (i * topUy + j * leftUy) * moduleHint;
+                        double score = addSampled(dark, size, version,
+                                new double[][]{src[0], src[1], src[2],
+                                        {size - 3.5, size - 3.5}},
+                                new double[][]{dst[0], dst[1], dst[2], {fx, fy}}, out);
+                        if (score > bestGrid) {
+                            bestGrid = score;
+                            bestFx = fx;
+                            bestFy = fy;
+                        }
+                    }
+                }
+                // Refine around the best grid corner at sub-module steps.
+                double refineStep = step * moduleHint / 3;
+                for (double dy = -step * moduleHint; dy <= step * moduleHint;
+                        dy += refineStep) {
+                    for (double dx = -step * moduleHint; dx <= step * moduleHint;
+                            dx += refineStep) {
+                        if (dx == 0 && dy == 0) continue;
+                        addSampled(dark, size, version,
+                                new double[][]{src[0], src[1], src[2],
+                                        {size - 3.5, size - 3.5}},
+                                new double[][]{dst[0], dst[1], dst[2],
+                                        {bestFx + dx, bestFy + dy}}, out);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void addSizeHypotheses(java.util.TreeSet<Integer> sizes, double estimate) {
+        int snapped = (int) Math.round((estimate - 17) / 4.0) * 4 + 17;
+        for (int s = snapped - 4; s <= snapped + 4; s += 4) {
+            if (s >= 21 && s <= 57) sizes.add(s);
+        }
+    }
+
+    private static double dist2(Finder a, Finder b) {
+        double dx = a.x - b.x, dy = a.y - b.y;
+        return dx * dx + dy * dy;
+    }
+
+    /** Mean module extent of two finders projected along the leg between them. */
+    private static double projectedModule(Finder a, Finder b) {
+        double dx = b.x - a.x, dy = b.y - a.y;
+        double len = Math.hypot(dx, dy);
+        if (len == 0) return a.module();
+        double ux = Math.abs(dx / len), uy = Math.abs(dy / len);
+        double ma = Math.hypot(a.moduleX * ux, a.moduleY * uy);
+        double mb = Math.hypot(b.moduleX * ux, b.moduleY * uy);
+        return Math.max(1, (ma + mb) / 2);
+    }
+
+    /** Affine prediction of a module point from the three finder corners. */
+    private static double[] predictFourth(double[][] src, double[][] dst,
+                                          double mx, double my) {
+        double u = (mx - src[0][0]) / (src[1][0] - src[0][0]);
+        double v = (my - src[0][1]) / (src[2][1] - src[0][1]);
+        return new double[]{
+                dst[0][0] + u * (dst[1][0] - dst[0][0]) + v * (dst[2][0] - dst[0][0]),
+                dst[0][1] + u * (dst[1][1] - dst[0][1]) + v * (dst[2][1] - dst[0][1])};
+    }
+
+    /** Samples the grid through the homography and scores the result. */
+    private static double addSampled(boolean[][] dark, int size, int version,
+                                   double[][] src, double[][] dst, List<Object[]> out) {
+        double[] h = homography(src, dst);
+        if (h == null) return 0;
+        boolean[][] sampled = new boolean[size][size];
+        int height = dark.length, width = dark[0].length;
+        for (int my = 0; my < size; my++) {
+            for (int mx = 0; mx < size; mx++) {
+                // Majority of a 3x3 sub-grid inside the module: tolerant
+                // of small corner error and of anti-aliased edges.
+                int darkCount = 0, total = 0;
+                for (double oy : new double[]{-0.25, 0, 0.25}) {
+                    for (double ox : new double[]{-0.25, 0, 0.25}) {
+                        double[] pt = applyHomography(h, mx + 0.5 + ox, my + 0.5 + oy);
+                        int px = (int) Math.round(pt[0]), py = (int) Math.round(pt[1]);
+                        if (px < 0 || py < 0 || px >= width || py >= height) continue;
+                        total++;
+                        if (dark[py][px]) darkCount++;
+                    }
+                }
+                sampled[my][mx] = total > 0 && darkCount * 2 > total;
+            }
+        }
+        double score = functionPatternScore(sampled, version);
+        if (score >= 0.70) out.add(new Object[]{score, sampled});
+        return score;
+    }
+
+    /**
+     * Module-to-image homography from four correspondences, solved as
+     * an 8x8 linear system (h33 = 1) by Gaussian elimination.
+     * Returns {h11,h12,h13,h21,h22,h23,h31,h32} or null if singular.
+     */
+    private static double[] homography(double[][] src, double[][] dst) {
+        double[][] a = new double[8][9];
+        for (int i = 0; i < 4; i++) {
+            double x = src[i][0], y = src[i][1], u = dst[i][0], v = dst[i][1];
+            a[2 * i] = new double[]{x, y, 1, 0, 0, 0, -u * x, -u * y, u};
+            a[2 * i + 1] = new double[]{0, 0, 0, x, y, 1, -v * x, -v * y, v};
+        }
+        for (int col = 0; col < 8; col++) {
+            int pivot = col;
+            for (int r = col + 1; r < 8; r++) {
+                if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+            }
+            if (Math.abs(a[pivot][col]) < 1e-12) return null;
+            double[] tmp = a[col]; a[col] = a[pivot]; a[pivot] = tmp;
+            for (int r = 0; r < 8; r++) {
+                if (r == col) continue;
+                double factor = a[r][col] / a[col][col];
+                for (int c2 = col; c2 < 9; c2++) a[r][c2] -= factor * a[col][c2];
+            }
+        }
+        double[] h = new double[8];
+        for (int i = 0; i < 8; i++) h[i] = a[i][8] / a[i][i];
+        return h;
+    }
+
+    private static double[] applyHomography(double[] h, double x, double y) {
+        double w = h[6] * x + h[7] * y + 1;
+        return new double[]{(h[0] * x + h[1] * y + h[2]) / w,
+                (h[3] * x + h[4] * y + h[5]) / w};
+    }
+
+    /**
+     * Scans rows for the finder run ratio dark:light:dark:light:dark =
+     * 1:1:3:1:1, cross-checks each hit vertically and horizontally,
+     * and merges repeated hits into one centre per finder pattern.
+     */
+    private static List<Finder> findFinders(boolean[][] dark) {
+        int height = dark.length, width = dark[0].length;
+        List<Finder> found = new ArrayList<>();
+        int rowStep = height > 1600 ? 2 : 1;
+        int[] runStart = new int[width + 1];
+        int[] runLength = new int[width + 1];
+        boolean[] runDark = new boolean[width + 1];
+        for (int y = 0; y < height; y += rowStep) {
+            int runs = 0;
+            int x = 0;
+            while (x < width) {
+                boolean d = dark[y][x];
+                int start = x;
+                while (x < width && dark[y][x] == d) x++;
+                runStart[runs] = start;
+                runLength[runs] = x - start;
+                runDark[runs] = d;
+                runs++;
+            }
+            for (int i = 0; i + 4 < runs; i++) {
+                if (!runDark[i]) continue;
+                int total = 0;
+                for (int j = 0; j < 5; j++) total += runLength[i + j];
+                if (total < 7) continue;
+                if (!ratioMatches(runLength, i, total, 7)) continue;
+                double centreX = runStart[i] + runLength[i] + runLength[i + 1]
+                        + runLength[i + 2] / 2.0;
+                Finder hit = crossCheckFinder(dark, centreX, y, total / 7.0);
+                if (hit != null) mergeFinder(found, hit);
+            }
+        }
+        // Real finders are confirmed by many rows; drop one-off noise
+        // unless that would leave fewer than three candidates.
+        found.sort(Comparator.comparingInt((Finder f) -> -f.count));
+        if (found.size() > 3) {
+            int top = found.get(0).count;
+            found.removeIf(f -> f.count < Math.max(2, top / 6));
+        }
+        return found;
+    }
+
+    /** 1:1:3:1:1 (units=7) or 1:1:1:1:1 (units=5) run-ratio test. */
+    private static boolean ratioMatches(int[] runs, int offset, int total, int units) {
+        double module = (double) total / units;
+        double tolerance = module * 0.65;
+        for (int j = 0; j < 5; j++) {
+            double expected = (units == 7 && j == 2) ? 3 * module : module;
+            if (Math.abs(runs[offset + j] - expected) > tolerance
+                    && Math.abs(runs[offset + j] - expected) > 1.5) return false;
+        }
+        return true;
+    }
+
+    private static boolean ratioMatches5(int[] runs, int total, int units) {
+        return ratioMatches(runs, 0, total, units);
+    }
+
+    /**
+     * Confirms a finder hit: the same ratio must appear on the vertical
+     * line through the centre, then again horizontally through the
+     * refined centre. Returns the refined centre or null.
+     */
+    private static Finder crossCheckFinder(boolean[][] dark, double cx, double cy,
+                                           double moduleHint) {
+        int[] vertical = runsThrough(dark, (int) Math.round(cx), (int) Math.round(cy), true);
+        if (vertical == null) return null;
+        int totalV = sum5(vertical);
+        if (!ratioMatches5(vertical, totalV, 7)) return null;
+        double centreY = centreOfRuns(dark, (int) Math.round(cx), (int) Math.round(cy),
+                true, vertical);
+        int[] horizontal = runsThrough(dark, (int) Math.round(cx),
+                (int) Math.round(centreY), false);
+        if (horizontal == null) return null;
+        int totalH = sum5(horizontal);
+        if (!ratioMatches5(horizontal, totalH, 7)) return null;
+        double centreX = centreOfRuns(dark, (int) Math.round(cx),
+                (int) Math.round(centreY), false, horizontal);
+        double moduleX = totalH / 7.0, moduleY = totalV / 7.0;
+        // Horizontal and vertical module sizes may differ under tilt,
+        // but not wildly; likewise versus the row-scan hint.
+        if (moduleX < 0.8 || moduleY < 0.8) return null;
+        double ratio = moduleX / moduleY;
+        if (ratio < 0.35 || ratio > 2.8) return null;
+        if (Math.abs(moduleX - moduleHint) > moduleHint * 0.9 + 1) return null;
+        return new Finder(centreX, centreY, moduleX, moduleY);
+    }
+
+    /**
+     * The five run lengths (dark, light, dark, light, dark) on the
+     * vertical/horizontal line through (cx, cy), where (cx, cy) lies in
+     * the middle dark run. Null if the pattern runs off the image or
+     * the centre pixel is light.
+     */
+    private static int[] runsThrough(boolean[][] dark, int cx, int cy, boolean vertical) {
+        int height = dark.length, width = dark[0].length;
+        if (cx < 0 || cy < 0 || cx >= width || cy >= height || !dark[cy][cx]) return null;
+        int[] runs = new int[5];
+        // Middle dark run, both directions from the centre pixel.
+        int back = 0, forward = 0;
+        while (true) {
+            int x = vertical ? cx : cx - back - 1, y = vertical ? cy - back - 1 : cy;
+            if (x < 0 || y < 0 || !dark[y][x]) break;
+            back++;
+        }
+        while (true) {
+            int x = vertical ? cx : cx + forward + 1, y = vertical ? cy + forward + 1 : cy;
+            if (x >= width || y >= height || !dark[y][x]) break;
+            forward++;
+        }
+        runs[2] = back + forward + 1;
+        // Light then dark, backwards.
+        int pos = back + 1;
+        while (true) {
+            int x = vertical ? cx : cx - pos, y = vertical ? cy - pos : cy;
+            if (x < 0 || y < 0) return null;
+            if (dark[y][x]) break;
+            runs[1]++; pos++;
+        }
+        while (true) {
+            int x = vertical ? cx : cx - pos, y = vertical ? cy - pos : cy;
+            if (x < 0 || y < 0) break;
+            if (!dark[y][x]) break;
+            runs[0]++; pos++;
+        }
+        // Light then dark, forwards.
+        pos = forward + 1;
+        while (true) {
+            int x = vertical ? cx : cx + pos, y = vertical ? cy + pos : cy;
+            if (x >= width || y >= height) return null;
+            if (dark[y][x]) break;
+            runs[3]++; pos++;
+        }
+        while (true) {
+            int x = vertical ? cx : cx + pos, y = vertical ? cy + pos : cy;
+            if (x >= width || y >= height) break;
+            if (!dark[y][x]) break;
+            runs[4]++; pos++;
+        }
+        if (runs[0] == 0 || runs[1] == 0 || runs[3] == 0 || runs[4] == 0) return null;
+        return runs;
+    }
+
+    /** Centre coordinate of the middle run measured by {@link #runsThrough}. */
+    private static double centreOfRuns(boolean[][] dark, int cx, int cy, boolean vertical,
+                                       int[] runs) {
+        // Walk back over the middle run to its first pixel, then centre it.
+        int start = vertical ? cy : cx;
+        while (start > 0) {
+            boolean d = vertical ? dark[start - 1][cx] : dark[cy][start - 1];
+            if (!d) break;
+            start--;
+        }
+        return start + runs[2] / 2.0;
+    }
+
+    private static int sum5(int[] runs) {
+        int total = 0;
+        for (int r : runs) total += r;
+        return total;
+    }
+
+    /** Merges a hit into a nearby known centre, or adds it as new. */
+    private static void mergeFinder(List<Finder> found, Finder hit) {
+        for (Finder f : found) {
+            double dx = f.x - hit.x, dy = f.y - hit.y;
+            double mergeDistance = Math.max(f.module(), hit.module()) * 1.6;
+            if (dx * dx + dy * dy <= mergeDistance * mergeDistance
+                    && Math.abs(f.module() - hit.module())
+                            <= Math.max(f.module(), hit.module()) * 0.6) {
+                int n = f.count;
+                f.x = (f.x * n + hit.x) / (n + 1);
+                f.y = (f.y * n + hit.y) / (n + 1);
+                f.moduleX = (f.moduleX * n + hit.moduleX) / (n + 1);
+                f.moduleY = (f.moduleY * n + hit.moduleY) / (n + 1);
+                f.count = n + 1;
+                return;
+            }
+        }
+        found.add(hit);
+    }
+
+    /**
+     * Searches near the predicted alignment-pattern centre by template
+     * matching the 5x5 alignment pattern (dark border, light ring,
+     * dark centre) sampled along the code's own axes — run-ratio
+     * scanning is unreliable here because the dark border merges with
+     * neighbouring dark data modules. Returns up to ten distinct
+     * centres, best match first.
+     */
+    private static List<Finder> findAlignments(boolean[][] dark, double px, double py,
+                                               double radius,
+                                               double topUx, double topUy,
+                                               double leftUx, double leftUy,
+                                               double moduleTop, double moduleLeft) {
+        double moduleHint = (moduleTop + moduleLeft) / 2;
+        double step = Math.max(1.5, moduleHint / 4);
+        List<Finder> hits = new ArrayList<>();
+        for (double cy = py - radius; cy <= py + radius; cy += step) {
+            for (double cx = px - radius; cx <= px + radius; cx += step) {
+                double[] best = alignmentTemplateScore(dark, cx, cy, topUx, topUy,
+                        leftUx, leftUy, moduleTop, moduleLeft);
+                if (best[0] >= 0.84) {
+                    Finder hit = new Finder(cx, cy, moduleTop * best[1],
+                            moduleLeft * best[1]);
+                    hit.quality = (1 - best[0])
+                            + Math.hypot(cx - px, cy - py) / (radius * 20);
+                    hits.add(hit);
+                }
+            }
+        }
+        hits.sort(Comparator.comparingDouble(f -> f.quality));
+        List<Finder> distinct = new ArrayList<>();
+        for (Finder hit : hits) {
+            boolean near = false;
+            for (Finder kept : distinct) {
+                if (Math.hypot(kept.x - hit.x, kept.y - hit.y) <= moduleHint * 1.5) {
+                    near = true;
+                    break;
+                }
+            }
+            if (!near) {
+                distinct.add(refineAlignment(dark, hit, topUx, topUy, leftUx, leftUy,
+                        moduleTop, moduleLeft, step));
+                if (distinct.size() >= 10) break;
+            }
+        }
+        return distinct;
+    }
+
+    /** Hill-climbs an alignment centre at shrinking step sizes. */
+    private static Finder refineAlignment(boolean[][] dark, Finder hit,
+                                          double topUx, double topUy,
+                                          double leftUx, double leftUy,
+                                          double moduleTop, double moduleLeft,
+                                          double step) {
+        double cx = hit.x, cy = hit.y;
+        double bestScore = alignmentTemplateScore(dark, cx, cy, topUx, topUy,
+                leftUx, leftUy, moduleTop, moduleLeft)[0];
+        for (double s = step; s >= 0.5; s /= 2) {
+            boolean moved = true;
+            while (moved) {
+                moved = false;
+                for (double dy = -s; dy <= s; dy += s) {
+                    for (double dx = -s; dx <= s; dx += s) {
+                        if (dx == 0 && dy == 0) continue;
+                        double score = alignmentTemplateScore(dark, cx + dx, cy + dy,
+                                topUx, topUy, leftUx, leftUy, moduleTop, moduleLeft)[0];
+                        if (score > bestScore) {
+                            bestScore = score;
+                            cx += dx;
+                            cy += dy;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        Finder refined = new Finder(cx, cy, hit.moduleX, hit.moduleY);
+        refined.quality = 1 - bestScore;
+        return refined;
+    }
+
+    /**
+     * Fraction of the 25 alignment-pattern modules matching at a
+     * candidate centre, maximised over local scale factors (perspective
+     * makes the far corner's modules smaller or larger than average).
+     * Returns {score, scale}.
+     */
+    private static double[] alignmentTemplateScore(boolean[][] dark, double cx, double cy,
+                                                   double topUx, double topUy,
+                                                   double leftUx, double leftUy,
+                                                   double moduleTop, double moduleLeft) {
+        int height = dark.length, width = dark[0].length;
+        double bestScore = 0, bestScale = 1;
+        for (double scale : new double[]{0.65, 0.8, 0.95, 1.1, 1.25}) {
+            int matched = 0;
+            for (int j = -2; j <= 2; j++) {
+                for (int i = -2; i <= 2; i++) {
+                    double x = cx + i * moduleTop * scale * topUx
+                            + j * moduleLeft * scale * leftUx;
+                    double y = cy + i * moduleTop * scale * topUy
+                            + j * moduleLeft * scale * leftUy;
+                    int px = (int) Math.round(x), py = (int) Math.round(y);
+                    if (px < 0 || py < 0 || px >= width || py >= height) continue;
+                    boolean expectedDark = Math.max(Math.abs(i), Math.abs(j)) != 1;
+                    if (dark[py][px] == expectedDark) matched++;
+                }
+            }
+            double score = matched / 25.0;
+            if (score > bestScore) {
+                bestScore = score;
+                bestScale = scale;
+            }
+        }
+        return new double[]{bestScore, bestScale};
     }
 
     private static int otsuThreshold(int[] histogram, int total) {

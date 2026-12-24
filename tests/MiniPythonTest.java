@@ -488,6 +488,101 @@ public class MiniPythonTest {
                 liveStopped.isStopped() || liveStopped.error() != null,
                 liveStopped.output());
 
+
+        // ---- expanded offline standard library (simulated, bounded) ----
+        expect("json dumps loads",
+                "import json\nprint(json.dumps({'a': [1, 2.5, True, None]}, sort_keys=True))\nprint(json.loads('{\"x\": [1, 2]}'))",
+                "{\"a\": [1, 2.5, true, null]}\n{'x': [1, 2]}\n");
+        expectContains("json circular rejected",
+                "import json\nx = []\nx.append(x)\nprint(json.dumps(x))", "دائري");
+        expectContains("json deep rejected",
+                "import json\nprint(json.loads('[' * 500 + ']' * 500))", "عمق JSON");
+        expect("re findall search sub",
+                "import re\nprint(re.findall(r'\\d+', 'a12 b345'))\nm = re.search(r'(?P<w>\\w+)@(\\w+)', 'user@host')\nprint(m.group('w'), m.group(2))\nprint(re.sub(r'\\s+', '-', 'a b  c'))",
+                "['12', '345']\nuser host\na-b-c\n");
+        expectContains("re catastrophic rejected",
+                "import re\nprint(re.search(r'(a+)+$', 'aaaaab'))", "تراجع");
+        expect("datetime date timedelta",
+                "from datetime import date, timedelta\nd = date(2026, 12, 24)\nprint(d.isoformat(), d.weekday(), d + timedelta(days=7))",
+                "2026-12-24 3 2026-12-31\n");
+        expect("datetime strftime fromisoformat",
+                "from datetime import datetime\ndt = datetime.fromisoformat('2026-01-02T03:04:05')\nprint(dt.strftime('%Y-%m-%d %H:%M'))",
+                "2026-01-02 03:04\n");
+        expect("collections counter defaultdict deque",
+                "from collections import Counter, defaultdict, deque\nc = Counter('banana')\nprint(c.most_common(2), c['z'])\ndd = defaultdict(list)\ndd['k'].append(1)\nprint(dict(dd))\ndq = deque([1, 2, 3], maxlen=3)\ndq.appendleft(0)\nprint(list(dq))",
+                "[('a', 3), ('n', 2)] 0\n{'k': [1]}\n[0, 1, 2]\n");
+        expect("collections namedtuple ordered chainmap",
+                "from collections import namedtuple, OrderedDict, ChainMap\nPoint = namedtuple('Point', ['x', 'y'])\npt = Point(3, 4)\nprint(pt.x, pt[1], pt._asdict())\nprint(OrderedDict([('b', 2), ('a', 1)]))\nprint(ChainMap({'a': 1}, {'a': 2, 'b': 3})['b'])",
+                "3 4 {'x': 3, 'y': 4}\nOrderedDict({'b': 2, 'a': 1})\n3\n");
+        expect("itertools basics",
+                "import itertools\nprint(list(itertools.islice(itertools.count(10, 5), 3)))\nprint(list(itertools.combinations('abc', 2)))\nprint(list(itertools.accumulate([1, 2, 3, 4])))",
+                "[10, 15, 20]\n[('a', 'b'), ('a', 'c'), ('b', 'c')]\n[1, 3, 6, 10]\n");
+        expectContains("itertools infinite bounded",
+                "import itertools\nprint(list(itertools.count()))", "حد حجم المجموعة");
+        expect("string template capwords",
+                "import string\nprint(string.capwords('hello world'))\nprint(string.Template('hi $name').substitute(name='walid'))",
+                "Hello World\nhi walid\n");
+        expect("textwrap wrap shorten",
+                "import textwrap\nprint(textwrap.wrap('one two three four five', width=7))\nprint(textwrap.shorten('hello beautiful world', width=12))",
+                "['one two', 'three', 'four', 'five']\nhello [...]\n");
+        expect("fractions arithmetic",
+                "from fractions import Fraction\nf = Fraction(6, 8)\nprint(f, f + Fraction(1, 4), float(f), Fraction(1, 3) * 3 == 1)",
+                "3/4 1 0.75 True\n");
+        expectContains("fractions huge exponent bounded",
+                "from fractions import Fraction\nprint(Fraction(2) ** 100000)", "حد أس Fraction");
+        expect("decimal arithmetic context",
+                "from decimal import Decimal, getcontext\nprint(Decimal('0.1') + Decimal('0.2'))\nctx = getcontext()\nctx.prec = 5\nprint(Decimal(10) / Decimal(3))",
+                "0.3\n3.3333\n");
+        expect("heapq bisect",
+                "import heapq, bisect\nh = [5, 1, 3]\nheapq.heapify(h)\nprint(heapq.heappop(h), heapq.nlargest(2, [1, 9, 4, 7]))\na = [1, 3, 5]\nbisect.insort(a, 4)\nprint(a, bisect.bisect_left(a, 3))",
+                "1 [9, 7]\n[1, 3, 4, 5] 1\n");
+        expect("operator getters",
+                "import operator\nprint(operator.add(2, 3), operator.itemgetter(1)([10, 20]))\nprint(sorted([('b', 2), ('a', 1)], key=operator.itemgetter(1)))",
+                "5 20\n[('a', 1), ('b', 2)]\n");
+        expect("unicodedata basics",
+                "import unicodedata\nprint(unicodedata.name('A'), unicodedata.category('5'))\nprint(unicodedata.lookup('ARABIC LETTER BEH'))",
+                "LATIN CAPITAL LETTER A Nd\nب\n");
+        expect("calendar copy pprint html",
+                "import calendar, copy, pprint, html\nprint(calendar.monthrange(2026, 2), calendar.isleap(2024))\nx = [[1]]\ny = copy.deepcopy(x)\ny[0].append(2)\nprint(x, y)\nprint(html.escape('<a>&'), html.unescape('&lt;b&gt;'))",
+                "(6, 28) True\n[[1]] [[1, 2]]\n&lt;a&gt;&amp; <b>\n");
+        expect("base64 hashlib bytes literal",
+                "import base64, hashlib\nprint(base64.b64encode(b'hi'), base64.b64decode('aGk='))\nprint(hashlib.sha256(b'abc').hexdigest()[:16])",
+                "b'aGk=' b'hi'\nba7816bf8f01cfea\n");
+        expectContains("hashlib pbkdf2 bounded",
+                "import hashlib\nprint(hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', 99999999))",
+                "حد تكرار pbkdf2_hmac");
+        expect("functools partial reduce lru decorator",
+                "import functools, operator\nprint(functools.reduce(lambda a, b: a + b, [1, 2, 3], 10))\nprint(functools.partial(operator.add, 5)(3))\n@functools.lru_cache(maxsize=10)\ndef fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\nprint(fib(20))",
+                "16\n8\n6765\n");
+        expect("array pathlib",
+                "from array import array\narr = array('i', [1, 2, 3])\narr.append(4)\nprint(arr.tolist(), arr.typecode)\nfrom pathlib import PurePosixPath\np = PurePosixPath('/a/b/c.txt')\nprint(p.name, p.suffix, p.parent)",
+                "[1, 2, 3, 4] i\nc.txt .txt /a/b\n");
+        expect("urllib parse dotted import",
+                "import urllib.parse\nprint(urllib.parse.quote('a b'), urllib.parse.unquote('a%20b'))\nprint(urllib.parse.parse_qsl('a=1&b=2'))\nfrom urllib.parse import urljoin\nprint(urljoin('https://example.com/a/b', '../c'))",
+                "a%20b a b\n[('a', '1'), ('b', '2')]\nhttps://example.com/c\n");
+        expect("contextlib fnmatch",
+                "import contextlib, fnmatch\nwith contextlib.suppress(ValueError):\n    raise ValueError('x')\nprint('ok', fnmatch.fnmatch('file.txt', '*.txt'))",
+                "ok True\n");
+        expect("math random statistics time extras",
+                "import math, statistics, time\nprint(math.comb(5, 2), math.perm(5, 2))\nprint(statistics.quantiles([1, 2, 3, 4, 5], n=4))\nprint(time.strftime('%Y', time.gmtime(0)))",
+                "10 20\n[1.5, 3.0, 4.5]\n1970\n");
+        expect("bytes bytearray encode",
+                "print(b'abc'[0], bytearray(b'ab')[1], bytes([104, 105]).decode())\nprint('سلام'.encode('utf-8').decode('utf-8'))",
+                "97 98 hi\nسلام\n");
+        expect("number and str extra methods",
+                "print((5).bit_length(), (3.0).is_integer(), 'Ab'.casefold())\nprint('hello'.removeprefix('he'), 'x'.encode())",
+                "3 True ab\nllo b'x'\n");
+        expectContains("os import blocked",
+                "import os", "غير مدعومة");
+        expectContains("native dunder blocked",
+                "from collections import Counter\nprint(Counter.__class__)", "ليس فيها");
+        expect("isinstance native types",
+                "from collections import Counter, deque\nfrom fractions import Fraction\nprint(isinstance(Counter(), dict), isinstance(deque(), list), isinstance(Fraction(1, 2), Fraction))",
+                "True False True\n");
+        expect("from import star json",
+                "from json import dumps, loads\nprint(loads(dumps({'a': 1})))",
+                "{'a': 1}\n");
+
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

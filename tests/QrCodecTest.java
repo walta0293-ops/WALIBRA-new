@@ -40,6 +40,95 @@ public class QrCodecTest {
         return out;
     }
 
+    /**
+     * Warps a QR matrix (with 4-module quiet zone) onto a canvas whose
+     * code corners land on the given quad (TL, TR, BR, BL in pixels),
+     * by inverse homography with 2x2 supersampling. darkLevel /
+     * lightLevel set contrast; gradient adds a left-to-right lighting
+     * ramp; blob draws an unrelated dark rectangle in a corner.
+     */
+    private static int[][] warp(boolean[][] matrix, int canvasW, int canvasH,
+                                double[][] quad, int darkLevel, int lightLevel,
+                                int gradient, boolean blob) {
+        int size = matrix.length;
+        double lo = -4, hi = size + 4; // module coords incl. quiet zone
+        double[][] src = {{lo, lo}, {hi, lo}, {hi, hi}, {lo, hi}};
+        double[] h = homography(src, quad); // module -> image
+        double[] inv = invertHomography(h);
+        int[][] img = new int[canvasH][canvasW];
+        for (int y = 0; y < canvasH; y++) {
+            for (int x = 0; x < canvasW; x++) {
+                int sum = 0;
+                for (double oy : new double[]{0.25, 0.75}) {
+                    for (double ox : new double[]{0.25, 0.75}) {
+                        double[] m = applyH(inv, x + ox, y + oy);
+                        int mx = (int) Math.floor(m[0]), my = (int) Math.floor(m[1]);
+                        boolean dark = mx >= 0 && my >= 0 && mx < size && my < size
+                                && matrix[my][mx];
+                        sum += dark ? darkLevel : lightLevel;
+                    }
+                }
+                int v = sum / 4 + (gradient * x) / Math.max(1, canvasW);
+                img[y][x] = Math.max(0, Math.min(255, v));
+            }
+        }
+        if (blob) {
+            for (int y = 8; y < 70; y++) Arrays.fill(img[y], 8, 110, darkLevel);
+        }
+        return img;
+    }
+
+    private static double[] homography(double[][] src, double[][] dst) {
+        double[][] a = new double[8][9];
+        for (int i = 0; i < 4; i++) {
+            double x = src[i][0], y = src[i][1], u = dst[i][0], v = dst[i][1];
+            a[2 * i] = new double[]{x, y, 1, 0, 0, 0, -u * x, -u * y, u};
+            a[2 * i + 1] = new double[]{0, 0, 0, x, y, 1, -v * x, -v * y, v};
+        }
+        for (int col = 0; col < 8; col++) {
+            int pivot = col;
+            for (int r = col + 1; r < 8; r++) {
+                if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+            }
+            double[] tmp = a[col]; a[col] = a[pivot]; a[pivot] = tmp;
+            for (int r = 0; r < 8; r++) {
+                if (r == col) continue;
+                double f = a[r][col] / a[col][col];
+                for (int c = col; c < 9; c++) a[r][c] -= f * a[col][c];
+            }
+        }
+        double[] h = new double[8];
+        for (int i = 0; i < 8; i++) h[i] = a[i][8] / a[i][i];
+        return h;
+    }
+
+    private static double[] invertHomography(double[] h) {
+        double[][] m = {{h[0], h[1], h[2]}, {h[3], h[4], h[5]}, {h[6], h[7], 1}};
+        double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        double[][] inv = new double[3][3];
+        inv[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / det;
+        inv[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / det;
+        inv[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / det;
+        inv[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) / det;
+        inv[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / det;
+        inv[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / det;
+        inv[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / det;
+        inv[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) / det;
+        inv[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / det;
+        double s = inv[2][2];
+        return new double[]{inv[0][0] / s, inv[0][1] / s, inv[0][2] / s,
+                inv[1][0] / s, inv[1][1] / s, inv[1][2] / s,
+                inv[2][0] / s, inv[2][1] / s};
+    }
+
+    private static double[] applyH(double[] h, double x, double y) {
+        double w = h[6] * x + h[7] * y + 1;
+        return new double[]{(h[0] * x + h[1] * y + h[2]) / w,
+                (h[3] * x + h[4] * y + h[5]) / w};
+    }
+
     public static void main(String[] args) throws Exception {
         // ---- Pairing payload text ----
         String payload = QrCodec.encodePairing("192.168.1.5", 8765, "123456");
@@ -195,6 +284,62 @@ public class QrCodecTest {
             for (int y = 10; y < 40; y++) Arrays.fill(img[y], 10, 190, 0);
             QrCodec.decodeGrayscale(img);
         });
+
+
+        // ---- Perspective / tilted camera images (generated warps) ----
+        String pairingText = QrCodec.decodeMatrix(pairing);
+        // Strong keystone: top edge short and slanted, bottom wide.
+        int[][] keystone = warp(pairing, 640, 640,
+                new double[][]{{120, 70}, {500, 150}, {560, 570}, {50, 490}},
+                0, 255, 0, false);
+        check("perspective keystone decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(keystone)));
+        // Opposite keystone, low contrast, unrelated dark blob in frame.
+        int[][] keystone2 = warp(pairing, 640, 640,
+                new double[][]{{60, 130}, {570, 60}, {490, 560}, {140, 570}},
+                45, 225, 0, true);
+        check("perspective opposite + low contrast + dark blob decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(keystone2)));
+        // Rotated ~35 degrees in the plane, off-centre.
+        int[][] rotatedImg = warp(pairing, 700, 700,
+                new double[][]{{300, 60}, {640, 300}, {400, 640}, {60, 400}},
+                0, 255, 0, false);
+        check("rotated 35 degrees decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(rotatedImg)));
+        // Upside-down-ish (180 rotation) with perspective.
+        int[][] upsideDown = warp(pairing, 640, 640,
+                new double[][]{{540, 560}, {90, 500}, {140, 80}, {560, 130}},
+                0, 255, 0, false);
+        check("upside-down perspective decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(upsideDown)));
+        // Version 1 (no alignment pattern) under perspective.
+        int[][] v1 = warp(small, 520, 520,
+                new double[][]{{110, 60}, {430, 120}, {470, 460}, {60, 410}},
+                0, 255, 0, false);
+        check("version 1 perspective decodes (no alignment pattern)",
+                "HELLO".equals(QrCodec.decodeGrayscale(v1)));
+        // Small code in a big frame (camera thumbnail scale).
+        int[][] smallCode = warp(pairing, 640, 480,
+                new double[][]{{230, 90}, {430, 120}, {450, 330}, {210, 300}},
+                20, 240, 0, false);
+        check("small tilted code in frame decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(smallCode)));
+        // Uneven lighting gradient across a tilted code.
+        int[][] gradientImg = warp(pairing, 640, 640,
+                new double[][]{{110, 80}, {520, 140}, {550, 560}, {70, 500}},
+                0, 150, 90, false);
+        check("tilted code under lighting gradient decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(gradientImg)));
+        // Salt-and-pepper noise on a tilted code.
+        int[][] noisy = warp(pairing, 640, 640,
+                new double[][]{{100, 90}, {530, 70}, {560, 540}, {80, 560}},
+                0, 255, 0, false);
+        java.util.Random rng = new java.util.Random(42);
+        for (int i = 0; i < 4000; i++) {
+            noisy[rng.nextInt(640)][rng.nextInt(640)] = rng.nextBoolean() ? 0 : 255;
+        }
+        check("tilted code with noise decodes",
+                pairingText.equals(QrCodec.decodeGrayscale(noisy)));
 
         check("ascii rendering has quiet zone",
                 QrCodec.toAscii(small, 1).split("\n")[0].trim().isEmpty()
