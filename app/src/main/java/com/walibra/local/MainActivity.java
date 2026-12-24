@@ -1,892 +1,1058 @@
 package com.walibra.local;
 
-import android.app.Activity;
-import android.content.Intent;
-import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
+import android.media.*;
 import android.net.Uri;
-import android.os.Bundle;
+import android.os.*;
 import android.speech.tts.TextToSpeech;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 import android.util.Base64;
-import android.util.TypedValue;
-import android.view.Gravity;
-import android.view.View;
-import android.view.WindowManager;
-import android.widget.Button;
-import android.widget.EditText;
-import android.widget.FrameLayout;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.SeekBar;
-import android.widget.TextView;
-import android.widget.Toast;
-
-import org.json.JSONObject;
-
-import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
-import java.net.ServerSocket;
-import java.net.Socket;
+import android.view.*;
+import android.widget.*;
+import org.json.*;
+import java.io.*;
+import java.net.*;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.Locale;
+import java.util.*;
+import java.util.concurrent.*;
 
 /**
- * WALIBRA local (offline) edition.
- *
- * Two phones on one hotspot / same Wi-Fi, no internet and no server:
- *  - Sender phone: runs a local TCP server, controls the scene.
- *  - Receiver phone: connects to the sender, shows the clean stage.
- * Pairing: 6-digit code shown on the sender + a 4-digit verification
- * number shown on both phones + explicit approval tap on the sender.
- * After first approval a session token lets the receiver reconnect
- * automatically and the sender re-pushes the current scene.
- *
- * Arabic rule: text is always one whole string in one TextView with
- * letter-spacing 0 and generous line spacing, so letters stay joined
- * and diacritics are never clipped. Never split per letter.
+ * WALIBRA 2.0 — silent TikTok stage, two phones or one, fully local.
+ * Sender controls, receiver shows only the approved scene (atomic,
+ * versioned). No internet service is contacted; sockets are LAN/hotspot.
  */
 public class MainActivity extends Activity {
     static final int PORT = 47123;
-    private static final int REQ_IMAGE = 41;
-    private static final int REQ_BG_IMAGE = 42;
-    private static final int NAVY = Color.parseColor("#0B1F3A");
-    private static final int CYAN = Color.parseColor("#19B5D6");
-    private static final int INK = Color.parseColor("#14202E");
+    static final int STAGE_W = 1080, STAGE_H = 1920;
+    static final int NAVY = 0xFF0B1F3A, SKY = 0xFF38BDF8, GOLD = 0xFFF5C542;
 
-    private SharedPreferences prefs;
-    private final SecureRandom random = new SecureRandom();
-    private final Object sendLock = new Object();
+    enum Role { NONE, SENDER, RECEIVER, SINGLE }
+    Role role = Role.NONE;
 
-    // Role / connection state
-    private boolean isSender;
-    private volatile boolean running;
-    private ServerSocket serverSocket;
-    private Socket peerSocket;              // accepted socket (sender) or own socket (receiver)
-    private DataInputStream peerIn;
-    private DataOutputStream peerOut;
-    private volatile boolean approved;
+    JSONObject scene = defaultScene();
+    long sceneVersion = 0;
+    long sceneStartMs = System.currentTimeMillis();
+    int selected = 0;
+    boolean drawMode = false;
+    String perfMode = "متوازن";
+    String soundPath = "د — بث صامت بصري";
 
-    // Pending approval on the sender
-    private Socket pendingSocket;
-    private DataInputStream pendingIn;
-    private DataOutputStream pendingOut;
+    ServerSocket server; Socket socket;
+    DataInputStream in; DataOutputStream out;
+    final Object writeLock = new Object();
+    volatile boolean connected = false, approved = false;
+    String pairingCode = "", sessionToken = "", receiverIp = "";
+    long lastPongMs = 0;
+    ExecutorService io = Executors.newCachedThreadPool();
+    Handler ui = new Handler(Looper.getMainLooper());
 
-    // Scene (single source of truth on the sender; mirrored on receiver)
-    private JSONObject scene = defaultScene();
-    private String imageB64 = "";
-    private String bgImageB64 = "";
-    private int textColor = Color.WHITE;
-    private int bgColor = NAVY;
-    private int textSizeSp = 40;
+    FrameLayout root; LinearLayout panel; StageView stage; VideoView videoView;
+    TextView status; EditText textInput, codeInput, ipInput, quizQ, quizOpts, pyInput, assistInput;
+    SeekBar seekX, seekY, seekW, seekH, seekSize;
+    Button floatBtn;
+    TextToSpeech tts; MediaPlayer music;
+    File videoFile; String pendingVideoName = "";
+    final List<String> assistQueue = new ArrayList<>();
+    int quizTimerSec = 0; boolean quizTimerRun = false;
 
-    // Sender UI refs
-    private TextView senderStatus;
-    private TextView approvalLabel;
-    private LinearLayout approvalRow;
-    private EditText textInput;
-    private TextView previewText;
-    private FrameLayout previewBox;
-
-    // Receiver UI refs
-    private TextView receiverStatus;
-    private FrameLayout stageRoot;
-    private ImageView stageBg;
-    private ImageView stageImage;
-    private TextView stageText;
-    private LinearLayout stageBar;
-    private String lastImageHash = "";
-    private String lastBgHash = "";
-
-    private TextToSpeech tts;
-    private boolean ttsReady;
-
-    private static JSONObject defaultScene() {
-        JSONObject s = new JSONObject();
+    static JSONObject defaultScene() {
         try {
-            s.put("type", "scene");
-            s.put("text", "");
-            s.put("size", 40);
-            s.put("color", Color.WHITE);
-            s.put("bgColor", NAVY);
-            s.put("image", "");
-            s.put("bgImage", "");
-            s.put("speak", false);
-            s.put("hidden", false);
-            s.put("version", 0);
-        } catch (Exception ignored) {}
-        return s;
+            JSONObject s = new JSONObject();
+            s.put("bg", NAVY); s.put("break", false); s.put("emergency", false);
+            JSONArray r = new JSONArray();
+            r.put(region("text", 60, 140, 960, 420, "مرحبًا بكم في بثّنا الصامت", 92));
+            r.put(region("text", 60, 1500, 960, 260, "اكتبوا في التعليقات", 64));
+            s.put("regions", r);
+            JSONObject q = new JSONObject();
+            q.put("idx", 0); q.put("revealed", false); q.put("hintShown", false);
+            q.put("timer", 30); q.put("team1", 0); q.put("team2", 0);
+            JSONArray qs = new JSONArray();
+            JSONObject q1 = new JSONObject();
+            q1.put("q", "ما عاصمة اليمن؟"); q1.put("opts", new JSONArray(Arrays.asList("صنعاء", "عدن", "تعز", "الحديدة")));
+            q1.put("correct", 0); q1.put("hint", "مدينة جبلية قديمة"); q1.put("points", 10);
+            qs.put(q1); q.put("questions", qs); s.put("quiz", q);
+            JSONObject v = new JSONObject();
+            v.put("name", ""); v.put("playing", false); v.put("pos", 0);
+            v.put("speed", 1.0); v.put("muted", false); v.put("loop", false);
+            s.put("video", v);
+            return s;
+        } catch (Exception e) { return new JSONObject(); }
+    }
+    static JSONObject region(String type, int x, int y, int w, int h, String text, int size) throws Exception {
+        JSONObject r = new JSONObject();
+        r.put("id", UUID.randomUUID().toString().substring(0, 8));
+        r.put("type", type); r.put("x", x); r.put("y", y); r.put("w", w); r.put("h", h);
+        r.put("z", 0); r.put("visible", true); r.put("text", text); r.put("size", size);
+        r.put("color", 0xFFFFFFFF); r.put("bg", 0); r.put("shape", "round");
+        r.put("start", 0); r.put("end", 0); r.put("repeat", 0); r.put("font", "sans");
+        r.put("expr", "سعيد"); r.put("img", ""); r.put("strokes", new JSONArray());
+        return r;
+    }
+    JSONArray regions() { try { return scene.getJSONArray("regions"); } catch (Exception e) { return new JSONArray(); } }
+    JSONObject sel() {
+        JSONArray r = regions();
+        if (r.length() == 0) return null;
+        selected = Math.max(0, Math.min(selected, r.length() - 1));
+        return r.optJSONObject(selected);
     }
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        prefs = getSharedPreferences("walibra", MODE_PRIVATE);
-        loadSceneFromDisk();
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        tts = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("ar")); });
         showHome();
+        ui.postDelayed(this::tick, 500);
     }
 
-    @Override
-    protected void onDestroy() {
-        running = false;
-        closeQuietly(peerSocket);
-        closeQuietly(pendingSocket);
-        try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
-        if (tts != null) { tts.stop(); tts.shutdown(); }
-        super.onDestroy();
+    void showHome() {
+        role = Role.NONE;
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(Color.WHITE);
+        l.addView(title("WALIBRA", 44, NAVY));
+        l.addView(label("لوحة البث الصامت — دون وجه ودون صوتك الحقيقي، ودون نت بين الجهازين.", 18));
+        l.addView(label("١ اختر دور هذا الجهاز  ٢ اقترن بالرمز  ٣ اختر قالبًا وابث", 16));
+        l.addView(bigBtn("جهاز مرسل — التحكم والكتابة", v -> startSender()));
+        l.addView(bigBtn("جهاز مستقبل — العرض النظيف للبث", v -> startReceiver()));
+        l.addView(bigBtn("جهاز واحد — مسرح وجدولة وتحكم عائم", v -> startSingle()));
+        l.addView(label("تنبيه صادق: وصول الصوت الداخلي إلى جمهور تيك توك لا يُدّعى قبل إثباته على جهازك في «فحص الصوت».", 14));
+        sv.addView(l); setContentView(sv);
+    }
+
+    void buildStageUi(boolean withPanel) {
+        root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
+        stage = new StageView(this);
+        root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
+        videoView = new VideoView(this); videoView.setVisibility(View.GONE);
+        root.addView(videoView, new FrameLayout.LayoutParams(10, 10));
+        status = new TextView(this); status.setTextColor(Color.WHITE);
+        status.setBackgroundColor(0xAA0B1F3A); status.setPadding(20, 10, 20, 10); status.setTextSize(15);
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        root.addView(status, sp);
+        if (withPanel) {
+            ScrollView sv = new ScrollView(this);
+            panel = col(); panel.setBackgroundColor(0xF2FFFFFF); panel.setPadding(28, 28, 28, 28);
+            sv.addView(panel);
+            root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+            floatBtn = bigBtn("إظهار / إخفاء التحكم", v -> sv.setVisibility(sv.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+            FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            root.addView(floatBtn, fp);
+            buildPanel();
+        } else {
+            stage.setOnClickListener(v -> status.setVisibility(status.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        }
+        setContentView(root);
+        refresh();
     }
 
     // ---------- small UI helpers ----------
-
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                getResources().getDisplayMetrics());
-    }
-
-    private TextView label(String text, int sp, int color, boolean bold) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setTextDirection(View.TEXT_DIRECTION_RTL);
-        t.setLineSpacing(0, 1.3f);
-        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
-        return t;
-    }
-
-    private Button bigButton(String text, int bg, int fg) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextSize(20);
-        b.setTextColor(fg);
-        b.setBackgroundColor(bg);
-        b.setMinHeight(dp(64));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, dp(6), 0, dp(6));
-        b.setLayoutParams(lp);
+    LinearLayout col() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+    LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); return l; }
+    TextView title(String t, int sp, int c) { TextView v = new TextView(this); v.setText(t); v.setTextSize(sp); v.setTextColor(c); v.setGravity(Gravity.CENTER); return v; }
+    TextView label(String t, int sp) { TextView v = new TextView(this); v.setText(t); v.setTextSize(sp); v.setTextColor(0xFF222222); v.setPadding(8, 12, 8, 8); return v; }
+    TextView head(String t) { TextView v = label(t, 20); v.setTextColor(NAVY); v.setTypeface(Typeface.DEFAULT_BOLD); return v; }
+    Button bigBtn(String t, View.OnClickListener c) {
+        Button b = new Button(this); b.setText(t); b.setTextSize(17); b.setAllCaps(false);
+        b.setMinHeight(120); b.setOnClickListener(c);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(8, 8, 8, 8); b.setLayoutParams(p);
         return b;
     }
-
-    private LinearLayout column(int pad) {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
-        l.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        return l;
+    Button btn(String t, View.OnClickListener c) {
+        Button b = new Button(this); b.setText(t); b.setTextSize(15); b.setAllCaps(false); b.setOnClickListener(c);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1); p.setMargins(4, 4, 4, 4); b.setLayoutParams(p);
+        return b;
     }
-
-    private void toast(String s) {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    EditText input(String hint, String val) {
+        EditText e = new EditText(this); e.setHint(hint); e.setText(val); e.setTextSize(16);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(8, 6, 8, 6); e.setLayoutParams(p);
+        return e;
     }
+    void toast(String t) { ui.post(() -> Toast.makeText(this, t, Toast.LENGTH_LONG).show()); }
+    void setStatus(String t) { ui.post(() -> { if (status != null) status.setText(t); }); }
 
-    // ---------- home ----------
+    // ---------- sender panel ----------
+    void buildPanel() {
+        panel.removeAllViews();
+        panel.addView(head(role == Role.SINGLE ? "وضع الجهاز الواحد" : "لوحة المرسل"));
+        if (role == Role.SENDER) panel.addView(label("رمز الاقتران: " + pairingCode + "   عنوان هذا الجهاز: " + localIp() + "\nعلى المستقبل: أدخل العنوان والرمز، ثم وافق هنا. الاتصال محلي دون نت.", 16));
+        LinearLayout r1 = row();
+        r1.addView(btn("عرض الآن", v -> pushScene()));
+        r1.addView(btn("استراحة آمنة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
+        r1.addView(btn("إخفاء فوري", v -> { putScene("emergency", !scene.optBoolean("emergency")); pushScene(); }));
+        panel.addView(r1);
 
-    private void showHome() {
-        running = false;
-        LinearLayout root = column(24);
-        root.setBackgroundColor(Color.WHITE);
-        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.addView(head("القوالب الجاهزة"));
+        LinearLayout rt = row();
+        rt.addView(btn("فقرة أسئلة", v -> applyTemplate("quiz")));
+        rt.addView(btn("خواطر وحكم", v -> applyTemplate("thoughts")));
+        rt.addView(btn("شريط أخبار", v -> applyTemplate("news")));
+        panel.addView(rt);
+        LinearLayout rt2 = row();
+        rt2.addView(btn("عدّاد ونتائج", v -> applyTemplate("counter")));
+        rt2.addView(btn("عرض صور", v -> applyTemplate("photos")));
+        rt2.addView(btn("شاشة استراحة", v -> applyTemplate("break")));
+        panel.addView(rt2);
 
-        TextView logo = label("WALIBRA", 44, NAVY, true);
-        logo.setGravity(Gravity.CENTER);
-        logo.setTextDirection(View.TEXT_DIRECTION_LTR);
-        root.addView(logo);
-        TextView sub = label("لوحة البث الصامت — نسخة محلية بدون نت", 18, INK, false);
-        sub.setGravity(Gravity.CENTER);
-        root.addView(sub);
+        panel.addView(head("المناطق الحرة — مسرح 1080×1920"));
+        LinearLayout ra = row();
+        ra.addView(btn("+ نص", v -> addRegion("text")));
+        ra.addView(btn("+ شكل", v -> addRegion("shape")));
+        ra.addView(btn("+ شخصية", v -> addRegion("character")));
+        ra.addView(btn("+ رسم", v -> addRegion("draw")));
+        panel.addView(ra);
+        LinearLayout ra2 = row();
+        ra2.addView(btn("السابقة", v -> { selected--; syncPanel(); }));
+        ra2.addView(btn("التالية", v -> { selected++; syncPanel(); }));
+        ra2.addView(btn("إظهار/إخفاء", v -> { JSONObject s = sel(); if (s != null) try { s.put("visible", !s.optBoolean("visible", true)); } catch (Exception e) {} refresh(); }));
+        ra2.addView(btn("حذف", v -> deleteRegion()));
+        panel.addView(ra2);
+        LinearLayout ra3 = row();
+        ra3.addView(btn("طبقة أعلى", v -> bumpZ(1)));
+        ra3.addView(btn("طبقة أسفل", v -> bumpZ(-1)));
+        ra3.addView(btn("صورة للمنطقة", v -> pickFile(1)));
+        ra3.addView(btn("لون/خلفية", v -> cycleColors()));
+        panel.addView(ra3);
+        textInput = input("نص المنطقة المختارة (عربي متصل)", "");
+        panel.addView(textInput);
+        LinearLayout ra4 = row();
+        ra4.addView(btn("تطبيق النص", v -> { JSONObject s = sel(); if (s != null) try { s.put("text", textInput.getText().toString()); } catch (Exception e) {} refresh(); }));
+        ra4.addView(btn("خط: نسخ/زخرفي", v -> cycleFont()));
+        ra4.addView(btn("رسم باللمس", v -> { drawMode = !drawMode; toast(drawMode ? "ارسم على المعاينة بعد إخفاء التحكم" : "توقف الرسم"); }));
+        panel.addView(ra4);
+        seekX = seek(panel, "الموضع الأفقي", STAGE_W, v -> setSel("x", v));
+        seekY = seek(panel, "الموضع العمودي", STAGE_H, v -> setSel("y", v));
+        seekW = seek(panel, "العرض", STAGE_W, v -> setSel("w", Math.max(40, v)));
+        seekH = seek(panel, "الارتفاع", STAGE_H, v -> setSel("h", Math.max(40, v)));
+        seekSize = seek(panel, "حجم الخط", 220, v -> setSel("size", Math.max(14, v)));
+        panel.addView(label("الخط الزمني للمنطقة (ثوانٍ): ظهور، اختفاء (0=دائم)، تكرار كل (0=بلا)", 14));
+        LinearLayout rtl = row();
+        EditText tStart = input("ظهور", "0"), tEnd = input("اختفاء", "0"), tRep = input("تكرار", "0");
+        tStart.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        tEnd.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        tRep.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        rtl.addView(tStart); rtl.addView(tEnd); rtl.addView(tRep);
+        rtl.addView(btn("جدولة", v -> {
+            JSONObject s = sel(); if (s == null) return;
+            try { s.put("start", num(tStart)); s.put("end", num(tEnd)); s.put("repeat", num(tRep)); } catch (Exception e) {}
+            sceneStartMs = System.currentTimeMillis(); refresh(); toast("جُدولت المنطقة");
+        }));
+        panel.addView(rtl);
 
-        root.addView(label("\n١. افتح نقطة اتصال من أحد الجوالين، وصِل الجوال الآخر بها.\n"
-                + "٢. اختر دور هذا الجهاز.\n"
-                + "٣. أدخل رمز الاقتران في المستقبل، ووافق من المرسل.", 17, INK, false));
+        panel.addView(head("الفيديو — مشاركة وتحكم كامل"));
+        LinearLayout rv = row();
+        rv.addView(btn("اختيار فيديو وإرساله", v -> pickFile(2)));
+        rv.addView(btn("تشغيل/إيقاف", v -> videoCmd("toggle")));
+        rv.addView(btn("إعادة", v -> videoCmd("restart")));
+        panel.addView(rv);
+        LinearLayout rv2 = row();
+        rv2.addView(btn("+10 ثوانٍ", v -> videoCmd("fwd")));
+        rv2.addView(btn("-10 ثوانٍ", v -> videoCmd("back")));
+        rv2.addView(btn("سرعة", v -> videoCmd("speed")));
+        rv2.addView(btn("كتم/تكرار", v -> videoCmd("muteLoop")));
+        panel.addView(rv2);
 
-        Button sender = bigButton("جهاز مرسل\n(التحكم والكتابة)", NAVY, Color.WHITE);
-        sender.setOnClickListener(v -> showSender());
-        root.addView(sender);
+        panel.addView(head("فقرة الأسئلة"));
+        quizQ = input("سؤال جديد", ""); panel.addView(quizQ);
+        quizOpts = input("الخيارات مفصولة بـ | والأول هو الصحيح", ""); panel.addView(quizOpts);
+        LinearLayout rq = row();
+        rq.addView(btn("أضف سؤالًا", v -> addQuestion()));
+        rq.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
+        rq.addView(btn("ابدأ العدّاد", v -> quizCmd("timer")));
+        panel.addView(rq);
+        LinearLayout rq2 = row();
+        rq2.addView(btn("أظهر التلميح", v -> quizCmd("hint")));
+        rq2.addView(btn("اكشف الإجابة", v -> quizCmd("reveal")));
+        rq2.addView(btn("نقاط فريق ١", v -> quizCmd("p1")));
+        rq2.addView(btn("نقاط فريق ٢", v -> quizCmd("p2")));
+        panel.addView(rq2);
 
-        Button receiver = bigButton("جهاز مستقبل\n(العرض النظيف للبث)", CYAN, Color.WHITE);
-        receiver.setOnClickListener(v -> showReceiver());
-        root.addView(receiver);
+        panel.addView(head("الصوت دون ميكروفون"));
+        LinearLayout rs = row();
+        rs.addView(btn("انطق النص", v -> speak(textInput.getText().toString())));
+        rs.addView(btn("مؤثر صوتي", v -> tone()));
+        rs.addView(btn("موسيقى من الجهاز", v -> pickFile(3)));
+        panel.addView(rs);
+        LinearLayout rs2 = row();
+        rs2.addView(btn("مسار الصوت: " + soundPath, v -> cycleSoundPath((Button) v)));
+        rs2.addView(btn("افحص صوت بثك", v -> soundCheck()));
+        panel.addView(rs2);
 
-        root.addView(label("\nيعمل دون إنترنت عبر نقطة الاتصال فقط. بث تيك توك نفسه يحتاج نت على جهاز العرض.",
-                14, Color.GRAY, false));
-        setContentView(root);
+        panel.addView(head("الشخصية والمساعد وPython"));
+        LinearLayout rc = row();
+        rc.addView(btn("تعبير: سعيد/حزين/متحمس", v -> cycleExpr()));
+        rc.addView(btn("شخصية تنفذ نصًا", v -> characterCmd()));
+        panel.addView(rc);
+        assistInput = input("تعليق مشاهد أو رد ملصوق من مساعد", ""); panel.addView(assistInput);
+        LinearLayout ras = row();
+        ras.addView(btn("اقترح ردًا", v -> assistSuggest()));
+        ras.addView(btn("موافق، اعرضه", v -> assistApprove()));
+        ras.addView(btn("تجاهله", v -> { if (!assistQueue.isEmpty()) assistQueue.remove(0); toast("تُجاهل الاقتراح"); }));
+        panel.addView(ras);
+        pyInput = input("كود Python", "for i in range(1, 6):\n    print(i, i*i)");
+        pyInput.setMinLines(4); panel.addView(pyInput);
+        LinearLayout rp = row();
+        rp.addView(btn("شغّل Python واعرض النتيجة", v -> runPython()));
+        rp.addView(btn("اعرض الكود", v -> setCodeRegion(pyInput.getText().toString())));
+        panel.addView(rp);
+
+        panel.addView(head("الأداء والفحص والمشهد"));
+        LinearLayout rpf = row();
+        rpf.addView(btn("الأداء: " + perfMode, v -> cyclePerf((Button) v)));
+        rpf.addView(btn("فحص قبل البث", v -> preflight()));
+        rpf.addView(btn("بطارية وحرارة", v -> batteryInfo()));
+        panel.addView(rpf);
+        LinearLayout rex = row();
+        rex.addView(btn("تصدير المشهد", v -> exportScene()));
+        rex.addView(btn("استيراد مشهد", v -> importScene()));
+        rex.addView(btn("استيراد خط", v -> pickFile(4)));
+        panel.addView(rex);
+        panel.addView(label("الخطوط: خطوط النظام العربية الآن؛ خطوط Typewriter Studio الـ39 لا تُضمّن قبل سجل تراخيص لكل خط، ويمكن استيراد خطك بنفسك. لا إعلانات في المسرح أبدًا.", 13));
+        syncPanel();
     }
-
-    // ---------- sender ----------
-
-    private String pairingCode() {
-        String code = prefs.getString("pairingCode", "");
-        if (code.length() != 6) {
-            code = String.format(Locale.US, "%06d", random.nextInt(1000000));
-            prefs.edit().putString("pairingCode", code).apply();
-        }
-        return code;
-    }
-
-    private void showSender() {
-        isSender = true;
-        running = true;
-        approved = false;
-
-        LinearLayout root = column(20);
-        root.setBackgroundColor(Color.WHITE);
-        root.addView(label("جهاز مرسل — بدون نت", 26, NAVY, true));
-        root.addView(label("١. تأكد أن المستقبل متصل بنقطة الاتصال نفسها.\n"
-                + "٢. أعطه العنوان والرمز التاليين.\n"
-                + "٣. وافق على الاتصال عندما يظهر رقم التحقق.", 16, INK, false));
-
-        TextView addr = label("عنوان هذا الجهاز: " + localIps() + "\nالمنفذ: " + PORT, 17, INK, true);
-        root.addView(addr);
-        TextView code = label("رمز الاقتران: " + pairingCode(), 30, NAVY, true);
-        root.addView(code);
-        Button newCode = bigButton("رمز اقتران جديد (يلغي الجلسة القديمة)", Color.LTGRAY, INK);
-        newCode.setTextSize(16);
-        newCode.setOnClickListener(v -> {
-            prefs.edit().remove("pairingCode").remove("sessionToken").apply();
-            code.setText("رمز الاقتران: " + pairingCode());
-            toast("تم إنشاء رمز جديد");
+    SeekBar seek(LinearLayout parent, String label, int max, java.util.function.IntConsumer c) {
+        parent.addView(label(label, 13));
+        SeekBar s = new SeekBar(this); s.setMax(max);
+        s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar b, int p, boolean user) { if (user) c.accept(p); }
+            public void onStartTrackingTouch(SeekBar b) {}
+            public void onStopTrackingTouch(SeekBar b) {}
         });
-        root.addView(newCode);
-
-        senderStatus = label("الحالة: بانتظار اتصال المستقبل…", 17, INK, true);
-        root.addView(senderStatus);
-
-        approvalLabel = label("", 18, NAVY, true);
-        approvalLabel.setVisibility(View.GONE);
-        root.addView(approvalLabel);
-        approvalRow = new LinearLayout(this);
-        approvalRow.setOrientation(LinearLayout.HORIZONTAL);
-        approvalRow.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        approvalRow.setVisibility(View.GONE);
-        Button approve = bigButton("موافق، صِله", Color.parseColor("#1E9E5A"), Color.WHITE);
-        approve.setOnClickListener(v -> approvePending(true));
-        Button reject = bigButton("رفض", Color.parseColor("#C0392B"), Color.WHITE);
-        reject.setOnClickListener(v -> approvePending(false));
-        approvalRow.addView(approve);
-        approvalRow.addView(reject);
-        root.addView(approvalRow);
-
-        // Preview
-        root.addView(label("معاينة ما يراه المشاهدون:", 16, INK, true));
-        previewBox = new FrameLayout(this);
-        previewBox.setBackgroundColor(bgColor);
-        previewBox.setMinimumHeight(dp(150));
-        previewText = label("", 28, textColor, true);
-        previewText.setGravity(Gravity.CENTER);
-        previewText.setLetterSpacing(0f);
-        previewBox.addView(previewText, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        root.addView(previewBox);
-
-        // Text input
-        textInput = new EditText(this);
-        textInput.setHint("اكتب النص الذي سيظهر…");
-        textInput.setTextSize(20);
-        textInput.setTextDirection(View.TEXT_DIRECTION_RTL);
-        textInput.setMinHeight(dp(72));
-        textInput.setText(scene.optString("text", ""));
-        root.addView(textInput);
-
-        root.addView(label("حجم الخط", 15, INK, false));
-        SeekBar size = new SeekBar(this);
-        size.setMax(72 - 18);
-        size.setProgress(textSizeSp - 18);
-        size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                textSizeSp = 18 + p;
-                refreshPreview();
-            }
-            public void onStartTrackingTouch(SeekBar s) {}
-            public void onStopTrackingTouch(SeekBar s) {}
-        });
-        root.addView(size);
-
-        root.addView(colorRow("لون النص:", new int[]{Color.WHITE, Color.BLACK,
-                Color.parseColor("#FFD54F"), CYAN}, c -> { textColor = c; refreshPreview(); }));
-        root.addView(colorRow("لون الخلفية:", new int[]{NAVY, Color.BLACK,
-                Color.parseColor("#123524"), Color.parseColor("#4A1230")},
-                c -> { bgColor = c; refreshPreview(); }));
-
-        Button pickImage = bigButton("اختر صورة للعرض", Color.LTGRAY, INK);
-        pickImage.setOnClickListener(v -> pickImage(REQ_IMAGE));
-        root.addView(pickImage);
-        Button pickBg = bigButton("اختر صورة خلفية منفصلة", Color.LTGRAY, INK);
-        pickBg.setOnClickListener(v -> pickImage(REQ_BG_IMAGE));
-        root.addView(pickBg);
-        Button clearImages = bigButton("إزالة الصورة والخلفية", Color.LTGRAY, INK);
-        clearImages.setOnClickListener(v -> { imageB64 = ""; bgImageB64 = ""; toast("أُزيلتا"); });
-        root.addView(clearImages);
-
-        Button show = bigButton("عرض الآن", NAVY, Color.WHITE);
-        show.setOnClickListener(v -> pushScene(false, false));
-        root.addView(show);
-        Button showSpeak = bigButton("عرض ونطق بصوت اصطناعي", CYAN, Color.WHITE);
-        showSpeak.setOnClickListener(v -> pushScene(true, false));
-        root.addView(showSpeak);
-        Button hide = bigButton("إخفاء فوري", Color.parseColor("#C0392B"), Color.WHITE);
-        hide.setOnClickListener(v -> pushScene(false, true));
-        root.addView(hide);
-        Button back = bigButton("رجوع", Color.WHITE, INK);
-        back.setOnClickListener(v -> { stopNetworking(); showHome(); });
-        root.addView(back);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(root);
-        setContentView(scroll);
-        refreshPreview();
-        startServer();
+        parent.addView(s); return s;
     }
-
-    private interface ColorPick { void pick(int color); }
-
-    private LinearLayout colorRow(String title, int[] colors, ColorPick pick) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(label(title, 15, INK, false));
-        for (int c : colors) {
-            Button b = new Button(this);
-            b.setBackgroundColor(c);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
-            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-            b.setLayoutParams(lp);
-            b.setOnClickListener(v -> pick.pick(c));
-            row.addView(b);
-        }
-        return row;
+    int num(EditText e) { try { return Integer.parseInt(e.getText().toString().trim()); } catch (Exception x) { return 0; } }
+    void putScene(String k, boolean v) { try { scene.put(k, v); } catch (Exception e) {} refresh(); }
+    void setSel(String k, int v) { JSONObject s = sel(); if (s != null) try { s.put(k, v); } catch (Exception e) {} refresh(); }
+    void syncPanel() {
+        JSONObject s = sel(); if (s == null) return;
+        if (textInput != null) textInput.setText(s.optString("text"));
+        if (seekX != null) { seekX.setProgress(s.optInt("x")); seekY.setProgress(s.optInt("y")); seekW.setProgress(s.optInt("w")); seekH.setProgress(s.optInt("h")); seekSize.setProgress(s.optInt("size", 60)); }
+        refresh();
     }
-
-    private void refreshPreview() {
-        if (previewText == null) return;
-        previewText.setText(textInput == null ? "" : textInput.getText().toString());
-        previewText.setTextColor(textColor);
-        previewText.setTextSize(Math.max(16, textSizeSp * 2 / 3));
-        previewBox.setBackgroundColor(bgColor);
-    }
-
-    private void pickImage(int request) {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("image/*");
-        startActivityForResult(i, request);
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-        new Thread(() -> {
-            try {
-                String b64 = encodeImage(uri);
-                runOnUiThread(() -> {
-                    if (requestCode == REQ_IMAGE) imageB64 = b64; else bgImageB64 = b64;
-                    toast("جهزت الصورة، اضغط «عرض الآن»");
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("تعذر قراءة الصورة"));
-            }
-        }).start();
-    }
-
-    /** Downscale to at most 1280px and JPEG-encode so local transfer stays fast. */
-    private String encodeImage(Uri uri) throws Exception {
-        try (InputStream in = getContentResolver().openInputStream(uri)) {
-            Bitmap bmp = BitmapFactory.decodeStream(in);
-            if (bmp == null) throw new IllegalStateException("not an image");
-            int max = 1280;
-            int w = bmp.getWidth(), h = bmp.getHeight();
-            if (Math.max(w, h) > max) {
-                float scale = (float) max / Math.max(w, h);
-                bmp = Bitmap.createScaledBitmap(bmp, Math.round(w * scale), Math.round(h * scale), true);
-            }
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos);
-            return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-        }
-    }
-
-    // ---------- sender networking ----------
-
-    private void startServer() {
-        new Thread(() -> {
-            try {
-                serverSocket = new ServerSocket(PORT);
-                while (running && isSender) {
-                    Socket s = serverSocket.accept();
-                    handleHello(s);
-                }
-            } catch (Exception e) {
-                if (running && isSender) {
-                    runOnUiThread(() -> setSenderStatus("تعذر بدء الخادم المحلي: " + e.getMessage()));
-                }
-            }
-        }).start();
-    }
-
-    private void handleHello(Socket s) {
-        new Thread(() -> {
-            try {
-                s.setSoTimeout(30000);
-                DataInputStream in = new DataInputStream(s.getInputStream());
-                DataOutputStream out = new DataOutputStream(s.getOutputStream());
-                String frame = FrameCodec.readFrame(in);
-                if (frame == null) { s.close(); return; }
-                JSONObject hello = new JSONObject(frame);
-                if (!"hello".equals(hello.optString("type"))) { s.close(); return; }
-                String code = hello.optString("code", "");
-                String nonce = hello.optString("nonce", "");
-                String token = hello.optString("token", "");
-                String storedToken = prefs.getString("sessionToken", "");
-                boolean tokenOk = storedToken.length() >= 16 && storedToken.equals(token);
-                if (!tokenOk && !pairingCode().equals(code)) {
-                    FrameCodec.writeFrame(out, "{\"type\":\"rejected\",\"reason\":\"bad-code\"}");
-                    s.close();
-                    runOnUiThread(() -> setSenderStatus("رُفض اتصال برمز خاطئ."));
-                    return;
-                }
-                s.setSoTimeout(0);
-                if (tokenOk) {
-                    adoptPeer(s, in, out);
-                    sendApproved(out);
-                    runOnUiThread(() -> setSenderStatus("المستقبل متصل ✓ (إعادة اتصال تلقائية)"));
-                    sendCurrentScene();
-                    watchPeerDisconnect();
-                } else {
-                    pendingSocket = s;
-                    pendingIn = in;
-                    pendingOut = out;
-                    String verify = FrameCodec.verificationNumber(code, nonce);
-                    runOnUiThread(() -> {
-                        approvalLabel.setText("جهاز مستقبل يطلب الاتصال.\nرقم التحقق: " + verify
-                                + "\nتأكد أنه الرقم نفسه على شاشة المستقبل، ثم وافق.");
-                        approvalLabel.setVisibility(View.VISIBLE);
-                        approvalRow.setVisibility(View.VISIBLE);
-                        setSenderStatus("بانتظار موافقتك على الاتصال…");
-                    });
-                }
-            } catch (Exception e) {
-                closeQuietly(s);
-            }
-        }).start();
-    }
-
-    private void approvePending(boolean ok) {
-        approvalLabel.setVisibility(View.GONE);
-        approvalRow.setVisibility(View.GONE);
-        final Socket s = pendingSocket;
-        final DataInputStream in = pendingIn;
-        final DataOutputStream out = pendingOut;
-        pendingSocket = null; pendingIn = null; pendingOut = null;
-        if (s == null) return;
-        new Thread(() -> {
-            try {
-                if (!ok) {
-                    FrameCodec.writeFrame(out, "{\"type\":\"rejected\",\"reason\":\"declined\"}");
-                    s.close();
-                    runOnUiThread(() -> setSenderStatus("رفضت الاتصال. بانتظار مستقبل آخر…"));
-                    return;
-                }
-                String token = randomToken();
-                prefs.edit().putString("sessionToken", token).apply();
-                adoptPeer(s, in, out);
-                sendApproved(out);
-                runOnUiThread(() -> setSenderStatus("المستقبل متصل ✓ اعرض النص والصورة الآن."));
-                sendCurrentScene();
-                watchPeerDisconnect();
-            } catch (Exception e) {
-                closeQuietly(s);
-            }
-        }).start();
-    }
-
-    private void adoptPeer(Socket s, DataInputStream in, DataOutputStream out) {
-        closeQuietly(peerSocket);
-        peerSocket = s;
-        peerIn = in;
-        peerOut = out;
-        approved = true;
-    }
-
-    private void sendApproved(DataOutputStream out) throws Exception {
-        JSONObject msg = new JSONObject();
-        msg.put("type", "approved");
-        msg.put("token", prefs.getString("sessionToken", ""));
-        synchronized (sendLock) {
-            FrameCodec.writeFrame(out, msg.toString());
-        }
-    }
-
-    /** Detect receiver disconnect so the sender status stays honest. */
-    private void watchPeerDisconnect() {
-        final Socket s = peerSocket;
-        final DataInputStream in = peerIn;
-        new Thread(() -> {
-            try {
-                while (running && isSender && s == peerSocket) {
-                    String frame = FrameCodec.readFrame(in);
-                    if (frame == null) break;
-                    JSONObject msg = new JSONObject(frame);
-                    if ("ping".equals(msg.optString("type"))) {
-                        synchronized (sendLock) {
-                            FrameCodec.writeFrame(peerOut, "{\"type\":\"pong\"}");
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-            if (s == peerSocket) {
-                approved = false;
-                runOnUiThread(() -> setSenderStatus("انقطع المستقبل. سيعيد الاتصال وحده عند عودته."));
-            }
-        }).start();
-    }
-
-    private void setSenderStatus(String s) {
-        if (senderStatus != null) senderStatus.setText("الحالة: " + s);
-    }
-
-    private void pushScene(boolean speak, boolean hidden) {
+    void addRegion(String type) {
+        int max = perfMode.equals("خفيف") ? 6 : perfMode.equals("كامل") ? 24 : 12;
+        if (regions().length() >= max) { toast("بلغت حد مناطق وضع الأداء " + perfMode); return; }
         try {
-            scene.put("text", textInput.getText().toString());
-            scene.put("size", textSizeSp);
-            scene.put("color", textColor);
-            scene.put("bgColor", bgColor);
-            scene.put("image", imageB64);
-            scene.put("bgImage", bgImageB64);
-            scene.put("speak", speak);
-            scene.put("hidden", hidden);
-            scene.put("version", scene.optLong("version", 0) + 1);
-        } catch (Exception ignored) {}
-        saveSceneToDisk();
-        refreshPreview();
-        if (!approved || peerOut == null) {
-            toast("حُفظ المشهد، وسيُعرض عند اتصال المستقبل");
-            return;
-        }
-        sendCurrentScene();
-        toast(hidden ? "أُخفي العرض" : "أُرسل إلى المستقبل");
+            JSONObject r = region(type, 90, 700, 900, type.equals("character") ? 700 : 360,
+                    type.equals("shape") ? "" : "نص جديد", 72);
+            r.put("z", regions().length());
+            if (type.equals("shape")) r.put("bg", SKY);
+            regions().put(r); selected = regions().length() - 1;
+        } catch (Exception e) {}
+        syncPanel();
+    }
+    void deleteRegion() {
+        JSONArray r = regions(); if (r.length() <= 1) { toast("يبقى عنصر واحد على الأقل"); return; }
+        JSONArray n = new JSONArray();
+        for (int i = 0; i < r.length(); i++) if (i != selected) n.put(r.optJSONObject(i));
+        try { scene.put("regions", n); } catch (Exception e) {}
+        selected = 0; syncPanel();
+    }
+    void bumpZ(int d) { JSONObject s = sel(); if (s != null) try { s.put("z", s.optInt("z") + d); } catch (Exception e) {} refresh(); }
+    void cycleColors() {
+        JSONObject s = sel(); if (s == null) return;
+        int[] cols = {0xFFFFFFFF, GOLD, SKY, 0xFF111111, 0xFF7CFC9A};
+        try {
+            int cur = s.optInt("color", 0xFFFFFFFF), idx = 0;
+            for (int i = 0; i < cols.length; i++) if (cols[i] == cur) idx = i;
+            s.put("color", cols[(idx + 1) % cols.length]);
+            s.put("bg", s.optInt("bg") == 0 ? 0x66000000 : 0);
+        } catch (Exception e) {}
+        refresh();
+    }
+    void cycleFont() {
+        JSONObject s = sel(); if (s == null) return;
+        String[] f = {"sans", "serif", "mono", "custom"};
+        try {
+            int idx = Arrays.asList(f).indexOf(s.optString("font", "sans"));
+            s.put("font", f[(idx + 1) % f.length]); toast("الخط: " + s.optString("font"));
+        } catch (Exception e) {}
+        refresh();
     }
 
-    private void sendCurrentScene() {
-        final String payload = scene.toString();
-        final DataOutputStream out = peerOut;
-        if (out == null) return;
-        new Thread(() -> {
-            try {
-                synchronized (sendLock) {
-                    FrameCodec.writeFrame(out, payload);
-                }
-            } catch (Exception e) {
-                approved = false;
-                runOnUiThread(() -> setSenderStatus("تعذر الإرسال، بانتظار إعادة اتصال المستقبل…"));
+    // ---------- templates ----------
+    void applyTemplate(String name) {
+        try {
+            JSONArray r = new JSONArray();
+            switch (name) {
+                case "quiz":
+                    r.put(region("quiz", 40, 180, 1000, 1250, "", 64));
+                    r.put(region("text", 60, 1560, 960, 220, "شاركوا إجاباتكم في التعليقات", 58));
+                    break;
+                case "thoughts":
+                    r.put(region("text", 60, 300, 960, 700, "خاطرة اليوم", 110));
+                    r.put(region("text", 60, 1050, 960, 500, "اكتب خاطرتك هنا", 72));
+                    break;
+                case "news":
+                    r.put(region("text", 60, 240, 960, 600, "العنوان الرئيسي", 96));
+                    JSONObject tick = region("ticker", 0, 1680, 1080, 170, "خبر عاجل • خبر آخر • تابعونا", 56);
+                    tick.put("bg", 0xFFB91C1C); r.put(tick);
+                    break;
+                case "counter":
+                    r.put(region("counter", 140, 420, 800, 700, "60", 240));
+                    r.put(region("text", 60, 1250, 960, 300, "النتائج تظهر هنا", 64));
+                    break;
+                case "photos":
+                    r.put(region("image", 60, 260, 960, 1100, "اختر صورة للمنطقة", 54));
+                    r.put(region("text", 60, 1450, 960, 260, "وصف الصورة أو المنتج", 62));
+                    break;
+                default:
+                    r.put(region("text", 60, 650, 960, 500, "نعود بعد لحظات", 110));
+                    r.put(region("character", 290, 1150, 500, 500, "", 60));
             }
-        }).start();
+            for (int i = 0; i < r.length(); i++) r.getJSONObject(i).put("z", i);
+            scene.put("regions", r); selected = 0;
+            sceneStartMs = System.currentTimeMillis();
+        } catch (Exception e) {}
+        syncPanel(); pushScene();
     }
 
-    // ---------- receiver ----------
+    // ---------- quiz ----------
+    JSONObject quiz() { JSONObject q = scene.optJSONObject("quiz"); return q == null ? new JSONObject() : q; }
+    void addQuestion() {
+        String[] opts = quizOpts.getText().toString().split("\\|");
+        if (quizQ.getText().toString().trim().isEmpty() || opts.length < 2) { toast("اكتب السؤال وخيارين على الأقل مفصولة بـ |"); return; }
+        try {
+            JSONObject q = new JSONObject();
+            q.put("q", quizQ.getText().toString().trim());
+            JSONArray o = new JSONArray();
+            for (int i = 0; i < Math.min(4, opts.length); i++) o.put(opts[i].trim());
+            q.put("opts", o); q.put("correct", 0); q.put("hint", "فكّر قليلًا"); q.put("points", 10);
+            quiz().getJSONArray("questions").put(q);
+            toast("أُضيف السؤال، الأول هو الصحيح");
+        } catch (Exception e) {}
+        refresh();
+    }
+    void quizCmd(String cmd) {
+        JSONObject q = quiz();
+        try {
+            int n = q.getJSONArray("questions").length();
+            switch (cmd) {
+                case "next": q.put("idx", Math.min(n - 1, q.optInt("idx") + 1)); q.put("revealed", false); q.put("hintShown", false); quizTimerRun = false; break;
+                case "timer": quizTimerSec = q.optInt("timer", 30); quizTimerRun = true; break;
+                case "hint": q.put("hintShown", true); break;
+                case "reveal": q.put("revealed", true); quizTimerRun = false; tone(); break;
+                case "p1": q.put("team1", q.optInt("team1") + 10); break;
+                case "p2": q.put("team2", q.optInt("team2") + 10); break;
+            }
+            q.put("timerLeft", quizTimerSec);
+        } catch (Exception e) {}
+        refresh(); pushScene();
+    }
 
-    private void showReceiver() {
-        isSender = false;
-        running = true;
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
-        LinearLayout root = column(20);
-        root.setBackgroundColor(Color.WHITE);
-        root.addView(label("جهاز مستقبل — بدون نت", 26, NAVY, true));
-        root.addView(label("١. صِل هذا الجهاز بنقطة اتصال المرسل.\n"
-                + "٢. أدخل عنوان المرسل ورمز الاقتران الظاهرين على شاشته.\n"
-                + "٣. قارن رقم التحقق، ثم وافق من المرسل.", 16, INK, false));
-        root.addView(label("عنوان هذا الجهاز: " + localIps(), 15, Color.GRAY, false));
-
-        EditText ipInput = new EditText(this);
-        ipInput.setHint("عنوان المرسل، مثال 192.168.43.1");
-        ipInput.setTextSize(20);
-        ipInput.setTextDirection(View.TEXT_DIRECTION_LTR);
-        ipInput.setText(prefs.getString("senderIp", ""));
-        root.addView(ipInput);
-
-        EditText codeInput = new EditText(this);
-        codeInput.setHint("رمز الاقتران من ٦ أرقام");
-        codeInput.setTextSize(22);
-        codeInput.setTextDirection(View.TEXT_DIRECTION_LTR);
-        codeInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-        root.addView(codeInput);
-
-        receiverStatus = label("الحالة: غير متصل", 17, INK, true);
-        root.addView(receiverStatus);
-
-        Button connect = bigButton("اتصال بالمرسل", CYAN, Color.WHITE);
-        connect.setOnClickListener(v -> {
-            String ip = ipInput.getText().toString().trim();
-            String code = codeInput.getText().toString().trim();
-            if (ip.isEmpty()) { toast("أدخل عنوان المرسل"); return; }
-            prefs.edit().putString("senderIp", ip).apply();
-            startReceiverLoop(ip, code);
+    // ---------- video / audio ----------
+    void videoCmd(String cmd) {
+        JSONObject v = scene.optJSONObject("video"); if (v == null) return;
+        try {
+            switch (cmd) {
+                case "toggle": v.put("playing", !v.optBoolean("playing")); break;
+                case "restart": v.put("pos", 0); v.put("playing", true); if (videoView != null) videoView.seekTo(0); break;
+                case "fwd": v.put("pos", (videoView != null ? videoView.getCurrentPosition() : v.optInt("pos")) + 10000); break;
+                case "back": v.put("pos", Math.max(0, (videoView != null ? videoView.getCurrentPosition() : v.optInt("pos")) - 10000)); break;
+                case "speed": { double s = v.optDouble("speed", 1); v.put("speed", s >= 2 ? 0.5 : s + 0.5); toast("السرعة " + v.optDouble("speed")); break; }
+                case "muteLoop": v.put("muted", !v.optBoolean("muted")); v.put("loop", !v.optBoolean("loop")); break;
+            }
+        } catch (Exception e) {}
+        applyVideo(); pushScene();
+    }
+    void applyVideo() {
+        if (videoView == null || videoFile == null || !videoFile.exists()) return;
+        JSONObject v = scene.optJSONObject("video"); if (v == null) return;
+        ui.post(() -> {
+            if (videoView.getVisibility() != View.VISIBLE) {
+                videoView.setVisibility(View.VISIBLE);
+                videoView.setVideoPath(videoFile.getAbsolutePath());
+                videoView.setOnPreparedListener(mp -> {
+                    mp.setLooping(v.optBoolean("loop"));
+                    try { mp.setPlaybackParams(mp.getPlaybackParams().setSpeed((float) v.optDouble("speed", 1))); } catch (Exception e) {}
+                    mp.setVolume(v.optBoolean("muted") ? 0 : 1, v.optBoolean("muted") ? 0 : 1);
+                    if (v.optBoolean("playing")) videoView.start();
+                });
+            }
+            int w = root.getWidth(), h = root.getHeight();
+            float sc = Math.min(w / (float) STAGE_W, h / (float) STAGE_H);
+            int vw = (int) (960 * sc), vh = (int) (760 * sc);
+            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(vw, vh);
+            p.leftMargin = (w - vw) / 2; p.topMargin = (int) (520 * sc) + (h - (int) (STAGE_H * sc)) / 2;
+            videoView.setLayoutParams(p);
+            if (v.optInt("pos") > 0) videoView.seekTo(v.optInt("pos"));
+            if (v.optBoolean("playing")) videoView.start(); else videoView.pause();
         });
-        root.addView(connect);
-
-        Button stage = bigButton("فتح شاشة العرض النظيفة", NAVY, Color.WHITE);
-        stage.setOnClickListener(v -> showStage());
-        root.addView(stage);
-
-        Button back = bigButton("رجوع", Color.WHITE, INK);
-        back.setOnClickListener(v -> { stopNetworking(); showHome(); });
-        root.addView(back);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(root);
-        setContentView(scroll);
-        initTts();
-
-        // If we paired before, reconnect on our own.
-        String lastIp = prefs.getString("senderIp", "");
-        if (!lastIp.isEmpty() && prefs.getString("sessionToken", "").length() >= 16) {
-            startReceiverLoop(lastIp, "");
-        }
+    }
+    void speak(String t) {
+        if (t == null || t.trim().isEmpty()) { toast("اكتب نصًا أولًا"); return; }
+        if (soundPath.startsWith("د")) toast("المسار د صامت بصري: النص يظهر ولا يُدّعى وصول صوت");
+        tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "walibra");
+        sendJson(msg("speak", t));
+    }
+    void tone() {
+        try { new ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 250); } catch (Exception e) {}
+        sendJson(msg("tone", ""));
+    }
+    void cycleSoundPath(Button b) {
+        String[] paths = {"أ — صوت داخلي عبر مشاركة الشاشة", "ب — صوت من جهاز البث", "ج — صوت عبر مكبر (معلن)", "د — بث صامت بصري"};
+        int i = Arrays.asList(paths).indexOf(soundPath);
+        soundPath = paths[(i + 1) % paths.length];
+        b.setText("مسار الصوت: " + soundPath);
+        if (soundPath.startsWith("ج")) toast("تحذير: صوت الغرفة قد يُسمع عبر المكبر");
+    }
+    void soundCheck() {
+        String log = getPreferences(MODE_PRIVATE).getString("soundLog", "لا فحص مسجل بعد");
+        new AlertDialog.Builder(this).setTitle("افحص صوت بثك")
+            .setMessage("١ شغّل بثًا تجريبيًا خاصًا من المستقبل بمشاركة الشاشة الرسمية.\n٢ انطق نصًا من WALIBRA.\n٣ شاهد من جهاز ثالث: هل وصل الصوت؟\n\nالمسار الحالي: " + soundPath + "\nسجل التوافق: " + log + "\n\nلا يُسمى أي مسار «يصل إلى البث» قبل إثباته هنا على جهازك.")
+            .setPositiveButton("وصل الصوت، سجّله", (d, w) -> getPreferences(MODE_PRIVATE).edit()
+                .putString("soundLog", Build.MODEL + " / أندرويد " + Build.VERSION.RELEASE + " / " + soundPath + " = يعمل").apply())
+            .setNegativeButton("لم يصل، سجّله", (d, w) -> getPreferences(MODE_PRIVATE).edit()
+                .putString("soundLog", Build.MODEL + " / أندرويد " + Build.VERSION.RELEASE + " / " + soundPath + " = لا يعمل").apply())
+            .setNeutralButton("إغلاق", null).show();
     }
 
-    private void startReceiverLoop(String ip, String code) {
-        running = true;
-        setReceiverStatus("جارٍ الاتصال بالمرسل…");
-        new Thread(() -> {
-            while (running && !isSender) {
+    // ---------- character / assistant / python ----------
+    void cycleExpr() {
+        JSONObject s = sel();
+        String[] ex = {"سعيد", "حزين", "متحمس", "يفكر", "ينام", "يضحك"};
+        if (s == null || !s.optString("type").equals("character")) { addRegion("character"); s = sel(); }
+        try {
+            int i = Arrays.asList(ex).indexOf(s.optString("expr", "سعيد"));
+            s.put("expr", ex[(i + 1) % ex.length]); toast("التعبير: " + s.optString("expr"));
+        } catch (Exception e) {}
+        refresh(); pushScene();
+    }
+    void characterCmd() {
+        String t = textInput.getText().toString();
+        JSONObject s = sel();
+        if (s == null || !s.optString("type").equals("character")) { addRegion("character"); s = sel(); }
+        String expr = t.contains("حزين") ? "حزين" : t.contains("حماس") || t.contains("متحمس") ? "متحمس"
+                : t.contains("فكر") ? "يفكر" : t.contains("نام") || t.contains("نوم") ? "ينام"
+                : t.contains("ضحك") ? "يضحك" : "سعيد";
+        try { s.put("expr", expr); s.put("text", t); } catch (Exception e) {}
+        refresh(); pushScene(); toast("نفّذت الشخصية: " + expr);
+    }
+    void assistSuggest() {
+        String c = assistInput.getText().toString().trim();
+        if (c.isEmpty()) { toast("الصق تعليقًا أو ردًا أولًا"); return; }
+        String sug = c.contains("؟") || c.contains("?")
+                ? "سؤال جميل! الإجابة بعد لحظات، شاركونا رأيكم"
+                : "أهلًا بك! نورت البث، اكتب لنا من أين تتابع";
+        assistQueue.add(sug);
+        toast("اقتراح بانتظار موافقتك: " + sug);
+    }
+    void assistApprove() {
+        if (assistQueue.isEmpty()) { toast("لا اقتراح بانتظار الموافقة"); return; }
+        String t = assistQueue.remove(0);
+        JSONObject s = sel();
+        if (s != null) try { s.put("text", t); } catch (Exception e) {}
+        if (textInput != null) textInput.setText(t);
+        refresh(); pushScene();
+    }
+    void runPython() {
+        String code = pyInput.getText().toString();
+        io.execute(() -> {
+            String outText;
+            try { outText = MiniPython.run(code); }
+            catch (Throwable e) { outText = "خطأ: " + e.getMessage(); }
+            String result = outText;
+            ui.post(() -> { setCodeRegion(result); toast("نتيجة Python ظهرت في المسرح"); });
+        });
+    }
+    void setCodeRegion(String t) {
+        JSONObject found = null;
+        JSONArray r = regions();
+        for (int i = 0; i < r.length(); i++) if (r.optJSONObject(i).optString("type").equals("code")) found = r.optJSONObject(i);
+        try {
+            if (found == null) { found = region("code", 60, 900, 960, 700, t, 52); found.put("bg", 0xFF0F172A); r.put(found); }
+            else found.put("text", t);
+        } catch (Exception e) {}
+        refresh(); pushScene();
+    }
+
+    // ---------- performance / preflight / export ----------
+    void cyclePerf(Button b) {
+        String[] m = {"خفيف", "متوازن", "كامل"};
+        perfMode = m[(Arrays.asList(m).indexOf(perfMode) + 1) % m.length];
+        b.setText("الأداء: " + perfMode);
+        toast(perfMode.equals("خفيف") ? "وضع خفيف: مناطق أقل وانتقالات بسيطة" : "وضع " + perfMode);
+    }
+    void preflight() {
+        new AlertDialog.Builder(this).setTitle("فحص قبل البث")
+            .setMessage("على جهاز المستقبل:\n١ فعّل «عدم الإزعاج».\n٢ أخفِ معاينات الإشعارات.\n٣ ثبّت التطبيق (Pin) إن دعم جهازك.\n٤ اشحن الجهاز واخفض السطوع لبث طويل.\n٥ جرّب «افحص صوت بثك» قبل البث لا أثناءه.\n\nWALIBRA لا يستطيع منع إشعارات أندرويد بنفسه، فهذا إرشاد صادق لا ادعاء منع.")
+            .setPositiveButton("تم", null).show();
+    }
+    void batteryInfo() {
+        Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        int level = i == null ? -1 : i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int temp = i == null ? -1 : i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) / 10;
+        String advice = temp >= 42 ? "الحرارة مرتفعة: خفّف الفيديو والتأثيرات" : "الحرارة مقبولة";
+        toast("البطارية " + level + "% — الحرارة " + temp + "° — " + advice);
+        if (temp >= 42) perfMode = "خفيف";
+    }
+    void exportScene() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("WALIBRA", scene.toString()));
+        toast("نُسخ المشهد، الصقه حيث تريد حفظه");
+    }
+    void importScene() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        try {
+            String t = cm.getPrimaryClip().getItemAt(0).getText().toString();
+            scene = new JSONObject(t); selected = 0; sceneStartMs = System.currentTimeMillis();
+            syncPanel(); pushScene(); toast("استُورد المشهد");
+        } catch (Exception e) { toast("لا مشهد صالح في الحافظة"); }
+    }
+
+    // ---------- roles & networking ----------
+    void startSingle() { role = Role.SINGLE; buildStageUi(true); setStatus("جهاز واحد — الجدولة تعمل وحدها، والزر العائم للتحكم"); }
+    void startSender() {
+        role = Role.SENDER;
+        pairingCode = String.format("%06d", new Random().nextInt(1000000));
+        buildStageUi(true);
+        setStatus("مرسل — بانتظار المستقبل على الشبكة المحلية");
+        io.execute(() -> {
+            try {
+                server = new ServerSocket(PORT);
+                while (role == Role.SENDER) {
+                    Socket s = server.accept();
+                    handlePeer(s, true);
+                }
+            } catch (Exception e) { setStatus("تعذر فتح منفذ الاتصال المحلي"); }
+        });
+    }
+    void startReceiver() {
+        role = Role.RECEIVER;
+        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(Color.WHITE);
+        l.addView(title("المستقبل", 36, NAVY));
+        l.addView(label("١ شغّل نقطة اتصال أحد الهاتفين أو صلهما بنفس الواي فاي (دون نت).\n٢ أدخل عنوان المرسل ورمز الاقتران الظاهرين عنده.\n٣ وافق على المرسل عند ظهور رقم التحقق.", 17));
+        ipInput = input("عنوان المرسل مثال 192.168.43.1", getPreferences(MODE_PRIVATE).getString("lastIp", ""));
+        codeInput = input("رمز الاقتران ٦ أرقام", "");
+        l.addView(ipInput); l.addView(codeInput);
+        l.addView(bigBtn("اتصل بالمرسل", v -> connectReceiver()));
+        l.addView(bigBtn("رجوع", v -> showHome()));
+        setContentView(l);
+    }
+    void connectReceiver() {
+        receiverIp = ipInput.getText().toString().trim();
+        pairingCode = codeInput.getText().toString().trim();
+        getPreferences(MODE_PRIVATE).edit().putString("lastIp", receiverIp).apply();
+        buildStageUi(false);
+        setStatus("جارٍ الاتصال بالمرسل محليًا…");
+        io.execute(() -> {
+            while (role == Role.RECEIVER) {
                 try {
                     Socket s = new Socket();
-                    s.connect(new java.net.InetSocketAddress(ip, PORT), 5000);
-                    s.setSoTimeout(0);
-                    DataInputStream in = new DataInputStream(s.getInputStream());
-                    DataOutputStream out = new DataOutputStream(s.getOutputStream());
-                    String nonce = randomToken().substring(0, 12);
-                    JSONObject hello = new JSONObject();
-                    hello.put("type", "hello");
-                    hello.put("code", code);
-                    hello.put("nonce", nonce);
-                    hello.put("token", prefs.getString("sessionToken", ""));
-                    FrameCodec.writeFrame(out, hello.toString());
-                    String verify = FrameCodec.verificationNumber(code, nonce);
-                    runOnUiThread(() -> setReceiverStatus(
-                            "بانتظار موافقة المرسل… رقم التحقق: " + verify));
-
-                    boolean sessionApproved = false;
-                    while (running && !isSender) {
-                        String frame = FrameCodec.readFrame(in);
-                        if (frame == null) break;
-                        JSONObject msg = new JSONObject(frame);
-                        String type = msg.optString("type");
-                        if ("approved".equals(type)) {
-                            sessionApproved = true;
-                            approved = true;
-                            peerSocket = s; peerIn = in; peerOut = out;
-                            String token = msg.optString("token", "");
-                            if (token.length() >= 16) {
-                                prefs.edit().putString("sessionToken", token).apply();
-                            }
-                            runOnUiThread(() -> {
-                                setReceiverStatus("متصل بالمرسل ✓");
-                                showStage();
-                            });
-                        } else if ("rejected".equals(type)) {
-                            runOnUiThread(() -> setReceiverStatus(
-                                    "رُفض الاتصال: تحقق من الرمز ووافق من المرسل."));
-                            s.close();
-                            return; // do not retry with a wrong code forever
-                        } else if ("scene".equals(type)) {
-                            scene = msg;
-                            saveSceneToDisk();
-                            runOnUiThread(() -> renderScene());
-                        }
-                    }
-                    if (sessionApproved) {
-                        approved = false;
-                        runOnUiThread(() -> setReceiverStatus("انقطع الاتصال، إعادة محاولة تلقائية…"));
-                    }
-                    closeQuietly(s);
+                    s.connect(new InetSocketAddress(receiverIp, PORT), 5000);
+                    handlePeer(s, false);
                 } catch (Exception e) {
-                    runOnUiThread(() -> setReceiverStatus(
-                            "لا اتصال بعد. تأكد من نقطة الاتصال والعنوان، إعادة محاولة…"));
+                    setStatus("استراحة آمنة — إعادة اتصال تلقائية…");
+                    try { Thread.sleep(2000); } catch (InterruptedException x) { return; }
                 }
-                try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
-            }
-        }).start();
-    }
-
-    private void setReceiverStatus(String s) {
-        if (receiverStatus != null) receiverStatus.setText("الحالة: " + s);
-    }
-
-    private void showStage() {
-        stageRoot = new FrameLayout(this);
-        stageRoot.setBackgroundColor(scene.optInt("bgColor", NAVY));
-
-        stageBg = new ImageView(this);
-        stageBg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        stageRoot.addView(stageBg, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-
-        stageImage = new ImageView(this);
-        stageImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        FrameLayout.LayoutParams imgLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        imgLp.setMargins(dp(16), dp(16), dp(16), dp(120));
-        stageRoot.addView(stageImage, imgLp);
-
-        stageText = label("", 40, Color.WHITE, true);
-        stageText.setGravity(Gravity.CENTER);
-        stageText.setLetterSpacing(0f); // joined Arabic letters, always
-        FrameLayout.LayoutParams txtLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        txtLp.setMargins(dp(20), dp(20), dp(20), dp(48));
-        stageRoot.addView(stageText, txtLp);
-
-        stageBar = new LinearLayout(this);
-        stageBar.setOrientation(LinearLayout.HORIZONTAL);
-        stageBar.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        stageBar.setBackgroundColor(Color.argb(200, 11, 31, 58));
-        receiverStatus = label(approved ? "متصل بالمرسل ✓" : "غير متصل", 16, Color.WHITE, true);
-        stageBar.addView(receiverStatus);
-        Button exit = new Button(this);
-        exit.setText("خروج من العرض");
-        exit.setOnClickListener(v -> showReceiver());
-        stageBar.addView(exit);
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP);
-        stageRoot.addView(stageBar, barLp);
-
-        stageRoot.setOnClickListener(v ->
-                stageBar.setVisibility(stageBar.getVisibility() == View.VISIBLE
-                        ? View.GONE : View.VISIBLE));
-        setContentView(stageRoot);
-        renderScene();
-    }
-
-    private void renderScene() {
-        if (stageRoot == null) return;
-        boolean hidden = scene.optBoolean("hidden", false);
-        stageRoot.setBackgroundColor(scene.optInt("bgColor", NAVY));
-        stageText.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
-        stageImage.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
-        stageText.setText(scene.optString("text", ""));
-        stageText.setTextColor(scene.optInt("color", Color.WHITE));
-        stageText.setTextSize(scene.optInt("size", 40));
-
-        String img = scene.optString("image", "");
-        String imgHash = String.valueOf(img.hashCode());
-        if (!imgHash.equals(lastImageHash)) {
-            lastImageHash = imgHash;
-            stageImage.setImageBitmap(decodeB64(img));
-        }
-        String bg = scene.optString("bgImage", "");
-        String bgHash = String.valueOf(bg.hashCode());
-        if (!bgHash.equals(lastBgHash)) {
-            lastBgHash = bgHash;
-            stageBg.setImageBitmap(decodeB64(bg));
-        }
-        if (scene.optBoolean("speak", false) && ttsReady && tts != null) {
-            String text = scene.optString("text", "");
-            if (!text.isEmpty()) {
-                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "walibra");
-            }
-        }
-    }
-
-    private Bitmap decodeB64(String b64) {
-        if (b64 == null || b64.isEmpty()) return null;
-        try {
-            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private void initTts() {
-        if (tts != null) return;
-        tts = new TextToSpeech(this, status -> {
-            if (status == TextToSpeech.SUCCESS) {
-                int r = tts.setLanguage(new Locale("ar"));
-                ttsReady = r != TextToSpeech.LANG_MISSING_DATA
-                        && r != TextToSpeech.LANG_NOT_SUPPORTED;
             }
         });
     }
-
-    // ---------- shared helpers ----------
-
-    private void stopNetworking() {
-        running = false;
-        approved = false;
-        closeQuietly(peerSocket);
-        closeQuietly(pendingSocket);
-        try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
-        peerSocket = null; pendingSocket = null;
-    }
-
-    private static void closeQuietly(Socket s) {
-        try { if (s != null) s.close(); } catch (Exception ignored) {}
-    }
-
-    private String randomToken() {
-        byte[] b = new byte[24];
-        random.nextBytes(b);
-        return Base64.encodeToString(b, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
-    }
-
-    private String localIps() {
-        List<String> ips = new ArrayList<>();
+    void handlePeer(Socket s, boolean isSender) {
         try {
-            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!ni.isUp() || ni.isLoopback()) continue;
-                for (InetAddress addr : Collections.list(ni.getInetAddresses())) {
-                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                        ips.add(addr.getHostAddress());
-                    }
+            socket = s; s.setTcpNoDelay(true);
+            in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+            out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+            if (!isSender) {
+                String nonce = UUID.randomUUID().toString().substring(0, 8);
+                JSONObject hello = msg("hello", pairingCode);
+                try { hello.put("nonce", nonce); hello.put("token", sessionToken); } catch (Exception e) {}
+                sendJson(hello);
+                setStatus("رقم التحقق: " + FrameCodec.verificationNumber(pairingCode, nonce) + " — وافق على المرسل");
+            }
+            String frame;
+            while ((frame = FrameCodec.readFrame(in)) != null) {
+                JSONObject m = new JSONObject(frame);
+                String type = m.optString("type");
+                if (isSender && type.equals("hello")) {
+                    String code = m.optString("body"), nonce = m.optString("nonce"), tok = m.optString("token");
+                    boolean known = !sessionToken.isEmpty() && sessionToken.equals(tok);
+                    if (!known && !code.equals(pairingCode)) { sendJson(msg("reject", "رمز خاطئ")); break; }
+                    String verify = FrameCodec.verificationNumber(pairingCode, nonce);
+                    if (known) { approvePeer(); }
+                    else ui.post(() -> new AlertDialog.Builder(this).setTitle("طلب اقتران مستقبل")
+                        .setMessage("رقم التحقق على الشاشتين: " + verify + "\nوافق فقط إن تطابق الرقم على جهازك الثاني.")
+                        .setPositiveButton("موافق، صِله", (d, w) -> io.execute(this::approvePeer))
+                        .setNegativeButton("رفض", (d, w) -> io.execute(() -> sendJson(msg("reject", "رُفض")))).show());
+                } else if (type.equals("approved")) {
+                    sessionToken = m.optString("token"); connected = true; approved = true;
+                    lastPongMs = System.currentTimeMillis();
+                    setStatus("متصل — بانتظار المشهد المعتمد");
+                } else if (type.equals("reject")) {
+                    setStatus("رُفض الاقتران: " + m.optString("body")); break;
+                } else if (type.equals("scene")) {
+                    long ver = m.optLong("version");
+                    if (ver <= sceneVersion && sceneVersion != 0) continue; // no old commands
+                    sceneVersion = ver;
+                    scene = new JSONObject(m.optString("body"));
+                    sceneStartMs = System.currentTimeMillis();
+                    connected = true; lastPongMs = System.currentTimeMillis();
+                    refresh(); applyVideo();
+                    setStatus("يعرض المشهد المعتمد رقم " + ver);
+                } else if (type.equals("ping")) {
+                    sendJson(msg("pong", ""));
+                } else if (type.equals("pong")) {
+                    lastPongMs = System.currentTimeMillis(); connected = true;
+                } else if (type.equals("speak")) {
+                    ui.post(() -> tts.speak(m.optString("body"), TextToSpeech.QUEUE_FLUSH, null, "w"));
+                } else if (type.equals("tone")) {
+                    ui.post(this::toneLocal);
+                } else if (type.equals("file_begin")) {
+                    pendingVideoName = m.optString("body");
+                    videoFile = new File(getCacheDir(), "walibra_media_" + pendingVideoName);
+                    try (FileOutputStream fos = new FileOutputStream(videoFile)) { /* truncate */ }
+                    setStatus("يستقبل ملفًا…");
+                } else if (type.equals("file_chunk")) {
+                    byte[] data = Base64.decode(m.optString("body"), Base64.DEFAULT);
+                    try (FileOutputStream fos = new FileOutputStream(videoFile, true)) { fos.write(data); }
+                } else if (type.equals("file_done")) {
+                    setStatus("وصل الملف وجاهز للعرض");
+                    if (pendingVideoName.endsWith(".mp3") || pendingVideoName.endsWith(".m4a") || pendingVideoName.endsWith(".ogg")) playMusic(videoFile);
+                    else applyVideo();
                 }
             }
-        } catch (Exception ignored) {}
-        return ips.isEmpty() ? "لا عنوان بعد — فعّل نقطة الاتصال أو الواي فاي"
-                : String.join(" ، ", ips);
+        } catch (Exception e) {
+            // fall through to safe break
+        } finally {
+            connected = false; approved = false;
+            if (role == Role.RECEIVER) {
+                try { scene.put("break", true); } catch (Exception e) {}
+                refresh(); setStatus("استراحة آمنة — انقطع الاتصال، إعادة اتصال تلقائية");
+            } else if (role == Role.SENDER) setStatus("انقطع المستقبل — بانتظار عودته");
+            try { if (s != null) s.close(); } catch (Exception e) {}
+        }
     }
-
-    private void saveSceneToDisk() {
-        try (FileOutputStream fos = new FileOutputStream(new File(getFilesDir(), "scene.json"))) {
-            fos.write(scene.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {}
+    void toneLocal() { try { new ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 250); } catch (Exception e) {} }
+    void approvePeer() {
+        if (sessionToken.isEmpty()) sessionToken = UUID.randomUUID().toString();
+        JSONObject m = msg("approved", ""); try { m.put("token", sessionToken); } catch (Exception e) {}
+        sendJson(m);
+        connected = true; approved = true; lastPongMs = System.currentTimeMillis();
+        setStatus("مقترن بالمستقبل — اعرض الآن");
+        pushScene();
     }
-
-    private void loadSceneFromDisk() {
-        try {
-            File f = new File(getFilesDir(), "scene.json");
-            if (!f.exists()) return;
-            byte[] bytes = new byte[(int) f.length()];
-            try (FileInputStream fis = new FileInputStream(f)) {
-                int read = fis.read(bytes);
-                if (read <= 0) return;
+    JSONObject msg(String type, String body) {
+        JSONObject m = new JSONObject();
+        try { m.put("type", type); m.put("body", body); } catch (Exception e) {}
+        return m;
+    }
+    void sendJson(JSONObject m) {
+        if (out == null) return;
+        io.execute(() -> {
+            synchronized (writeLock) {
+                try { FrameCodec.writeFrame(out, m.toString()); } catch (Exception e) {}
             }
-            scene = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            imageB64 = scene.optString("image", "");
-            bgImageB64 = scene.optString("bgImage", "");
-            textColor = scene.optInt("color", Color.WHITE);
-            bgColor = scene.optInt("bgColor", NAVY);
-            textSizeSp = scene.optInt("size", 40);
-        } catch (Exception ignored) {}
+        });
+    }
+    void pushScene() {
+        refresh();
+        if (role != Role.SENDER) return;
+        sceneVersion++;
+        JSONObject m = msg("scene", scene.toString());
+        try { m.put("version", sceneVersion); } catch (Exception e) {}
+        sendJson(m);
+        setStatus(connected ? "أُرسل المشهد رقم " + sceneVersion : "المشهد جاهز — سيصل عند اقتران المستقبل");
+    }
+    String localIp() {
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs.hasMoreElements()) {
+                Enumeration<InetAddress> addrs = ifs.nextElement().getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (!a.isLoopbackAddress() && a instanceof Inet4Address) return a.getHostAddress();
+                }
+            }
+        } catch (Exception e) {}
+        return "غير معروف — فعّل نقطة الاتصال";
+    }
+
+    // ---------- files ----------
+    void pickFile(int kind) {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType(kind == 1 ? "image/*" : kind == 2 ? "video/*" : kind == 3 ? "audio/*" : "*/*");
+        startActivityForResult(i, kind);
+    }
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        io.execute(() -> {
+            try {
+                if (req == 1) {
+                    Bitmap bmp = BitmapFactory.decodeStream(getContentResolver().openInputStream(uri));
+                    Bitmap small = Bitmap.createScaledBitmap(bmp, 720, Math.max(1, 720 * bmp.getHeight() / bmp.getWidth()), true);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    small.compress(Bitmap.CompressFormat.JPEG, 78, bos);
+                    String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+                    ui.post(() -> {
+                        JSONObject s = sel();
+                        if (s == null || !s.optString("type").equals("image")) { addRegion("image"); s = sel(); }
+                        try { s.put("img", b64); s.put("text", ""); } catch (Exception e) {}
+                        refresh(); pushScene();
+                    });
+                } else if (req == 4) {
+                    File f = new File(getCacheDir(), "custom_font.ttf");
+                    copyUri(uri, f);
+                    ui.post(() -> { StageView.customFont = Typeface.createFromFile(f); toast("استُورد خطك، اختر font=custom في المنطقة"); refresh(); });
+                } else {
+                    String ext = req == 2 ? ".mp4" : ".mp3";
+                    File f = new File(getCacheDir(), "walibra_media_local" + ext);
+                    copyUri(uri, f);
+                    if (f.length() > 60L * 1024 * 1024) { toast("الملف أكبر من 60MB، اختر نسخة أخف"); return; }
+                    videoFile = f;
+                    ui.post(() -> {
+                        try { scene.optJSONObject("video").put("name", f.getName()); scene.optJSONObject("video").put("playing", true); } catch (Exception e) {}
+                        if (req == 3) playMusic(f); else applyVideo();
+                    });
+                    sendFile(f, "media" + ext);
+                    ui.post(this::pushScene);
+                }
+            } catch (Exception e) { toast("تعذر قراءة الملف"); }
+        });
+    }
+    void copyUri(Uri uri, File f) throws Exception {
+        try (InputStream is = getContentResolver().openInputStream(uri); FileOutputStream fos = new FileOutputStream(f)) {
+            byte[] buf = new byte[65536]; int n;
+            while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+        }
+    }
+    void sendFile(File f, String name) {
+        if (role != Role.SENDER || out == null) return;
+        sendJson(msg("file_begin", name));
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[384 * 1024]; int n; long sent = 0;
+            while ((n = fis.read(buf)) > 0) {
+                sendJson(msg("file_chunk", Base64.encodeToString(Arrays.copyOf(buf, n), Base64.NO_WRAP)));
+                sent += n;
+                setStatus("يرسل الملف… " + (sent * 100 / Math.max(1, f.length())) + "%");
+            }
+        } catch (Exception e) {}
+        sendJson(msg("file_done", name));
+    }
+    void playMusic(File f) {
+        try {
+            if (music != null) music.release();
+            music = new MediaPlayer();
+            music.setDataSource(f.getAbsolutePath());
+            music.setLooping(true); music.prepare(); music.start();
+            toast("الموسيقى تعمل — تأكد من حقوقها قبل البث");
+        } catch (Exception e) { toast("تعذر تشغيل الموسيقى"); }
+    }
+
+    // ---------- tick: heartbeat, watchdog, timeline, quiz timer ----------
+    void tick() {
+        try {
+            if (role == Role.SENDER && connected) sendJson(msg("ping", ""));
+            if (role == Role.RECEIVER && approved && System.currentTimeMillis() - lastPongMs > 3000) {
+                approved = false;
+                try { scene.put("break", true); } catch (Exception e) {}
+                setStatus("استراحة آمنة — فقد الاتصال");
+            }
+            if (quizTimerRun && quizTimerSec > 0) {
+                quizTimerSec--;
+                try { quiz().put("timerLeft", quizTimerSec); } catch (Exception e) {}
+                if (quizTimerSec == 0) { quizTimerRun = false; quizCmd("reveal"); }
+                else if (role == Role.SENDER) pushScene();
+            }
+            refresh();
+        } catch (Exception e) {}
+        ui.postDelayed(this::tick, 1000);
+    }
+    void refresh() { ui.post(() -> { if (stage != null) stage.invalidate(); }); }
+
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        try { if (server != null) server.close(); } catch (Exception e) {}
+        try { if (socket != null) socket.close(); } catch (Exception e) {}
+        if (tts != null) tts.shutdown();
+        if (music != null) music.release();
+    }
+
+    // ---------- stage rendering ----------
+    class StageView extends View {
+        static Typeface customFont;
+        final Map<String, Bitmap> imgCache = new HashMap<>();
+        JSONArray curStroke;
+        StageView(Context c) { super(c); setBackgroundColor(Color.BLACK); }
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (!drawMode || role == Role.RECEIVER) return super.onTouchEvent(e);
+            JSONObject s = sel();
+            if (s == null || !s.optString("type").equals("draw")) return true;
+            float sc = Math.min(getWidth() / (float) STAGE_W, getHeight() / (float) STAGE_H);
+            float ox = (getWidth() - STAGE_W * sc) / 2, oy = (getHeight() - STAGE_H * sc) / 2;
+            int x = (int) ((e.getX() - ox) / sc), y = (int) ((e.getY() - oy) / sc);
+            try {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    curStroke = new JSONArray(); s.getJSONArray("strokes").put(curStroke);
+                }
+                if (curStroke != null) { JSONArray p = new JSONArray(); p.put(x); p.put(y); curStroke.put(p); }
+                if (e.getAction() == MotionEvent.ACTION_UP) pushScene();
+            } catch (Exception ex) {}
+            invalidate(); return true;
+        }
+        boolean timelineVisible(JSONObject r) {
+            int start = r.optInt("start"), end = r.optInt("end"), rep = r.optInt("repeat");
+            long t = (System.currentTimeMillis() - sceneStartMs) / 1000;
+            if (rep > 0) t = t % rep;
+            if (t < start) return false;
+            return end == 0 || t < end;
+        }
+        @Override protected void onDraw(Canvas cv) {
+            super.onDraw(cv);
+            float sc = Math.min(getWidth() / (float) STAGE_W, getHeight() / (float) STAGE_H);
+            float ox = (getWidth() - STAGE_W * sc) / 2, oy = (getHeight() - STAGE_H * sc) / 2;
+            cv.save(); cv.translate(ox, oy); cv.scale(sc, sc);
+            cv.clipRect(0, 0, STAGE_W, STAGE_H);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(scene.optInt("bg", NAVY));
+            cv.drawRect(0, 0, STAGE_W, STAGE_H, p);
+            if (scene.optBoolean("emergency")) {
+                drawText(cv, "توقف مؤقت", 60, 800, 960, 200, 100, Color.WHITE, "sans");
+                cv.restore(); return;
+            }
+            if (scene.optBoolean("break")) {
+                drawText(cv, "نعود بعد لحظات", 60, 750, 960, 260, 110, Color.WHITE, "sans");
+                drawCharacter(cv, 340, 1080, 400, 400, "ينام");
+                cv.restore(); return;
+            }
+            JSONArray r = regions();
+            List<JSONObject> sorted = new ArrayList<>();
+            for (int i = 0; i < r.length(); i++) sorted.add(r.optJSONObject(i));
+            sorted.sort(Comparator.comparingInt(a -> a.optInt("z")));
+            for (JSONObject reg : sorted) {
+                if (!reg.optBoolean("visible", true) || !timelineVisible(reg)) continue;
+                drawRegion(cv, reg);
+            }
+            cv.restore();
+        }
+        void drawRegion(Canvas cv, JSONObject r) {
+            int x = r.optInt("x"), y = r.optInt("y"), w = r.optInt("w"), h = r.optInt("h");
+            String type = r.optString("type");
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            if (r.optInt("bg") != 0) {
+                p.setColor(r.optInt("bg"));
+                cv.drawRoundRect(x, y, x + w, y + h, 36, 36, p);
+            }
+            switch (type) {
+                case "shape":
+                    p.setColor(r.optInt("bg") != 0 ? r.optInt("bg") : SKY);
+                    if (r.optString("shape").equals("circle")) cv.drawOval(x, y, x + w, y + h, p);
+                    else cv.drawRoundRect(x, y, x + w, y + h, 48, 48, p);
+                    break;
+                case "image": {
+                    String b64 = r.optString("img");
+                    if (!b64.isEmpty()) {
+                        Bitmap bmp = imgCache.get(r.optString("id"));
+                        if (bmp == null) {
+                            byte[] data = Base64.decode(b64, Base64.DEFAULT);
+                            bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
+                            if (bmp != null) imgCache.put(r.optString("id"), bmp);
+                        }
+                        if (bmp != null) cv.drawBitmap(bmp, null, new Rect(x, y, x + w, y + h), p);
+                    } else drawText(cv, r.optString("text"), x, y, w, h, r.optInt("size", 54), r.optInt("color", -1), r.optString("font"));
+                    break;
+                }
+                case "character":
+                    drawCharacter(cv, x, y, w, h, r.optString("expr", "سعيد"));
+                    if (!r.optString("text").isEmpty())
+                        drawText(cv, r.optString("text"), x, y + h - 120, w, 120, 48, Color.WHITE, "sans");
+                    break;
+                case "draw": {
+                    p.setColor(GOLD); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(10); p.setStrokeCap(Paint.Cap.ROUND);
+                    JSONArray strokes = r.optJSONArray("strokes");
+                    if (strokes != null) for (int i = 0; i < strokes.length(); i++) {
+                        JSONArray st = strokes.optJSONArray(i); if (st == null) continue;
+                        Path path = new Path();
+                        for (int j = 0; j < st.length(); j++) {
+                            JSONArray pt = st.optJSONArray(j); if (pt == null) continue;
+                            if (j == 0) path.moveTo(pt.optInt(0), pt.optInt(1));
+                            else path.lineTo(pt.optInt(0), pt.optInt(1));
+                        }
+                        cv.drawPath(path, p);
+                    }
+                    p.setStyle(Paint.Style.FILL);
+                    break;
+                }
+                case "quiz": drawQuiz(cv, x, y, w, h); break;
+                case "counter": {
+                    long t = Math.max(0, 60 - (System.currentTimeMillis() - sceneStartMs) / 1000);
+                    drawText(cv, String.valueOf(t), x, y, w, h, r.optInt("size", 200), GOLD, "sans");
+                    break;
+                }
+                case "ticker": {
+                    long off = (System.currentTimeMillis() / 12) % (w + 900);
+                    drawText(cv, r.optString("text"), x + w - (int) off, y, w + 900, h, r.optInt("size", 56), Color.WHITE, "sans");
+                    break;
+                }
+                default:
+                    drawText(cv, r.optString("text"), x, y, w, h, r.optInt("size", 64), r.optInt("color", -1), r.optString("font"));
+            }
+        }
+        void drawQuiz(Canvas cv, int x, int y, int w, int h) {
+            JSONObject q = quiz();
+            JSONArray qs = q.optJSONArray("questions");
+            if (qs == null || qs.length() == 0) { drawText(cv, "لا أسئلة بعد", x, y, w, h, 64, Color.WHITE, "sans"); return; }
+            int idx = Math.min(q.optInt("idx"), qs.length() - 1);
+            JSONObject cur = qs.optJSONObject(idx);
+            drawText(cv, "السؤال " + (idx + 1) + " من " + qs.length(), x, y, w, 80, 44, SKY, "sans");
+            drawText(cv, cur.optString("q"), x, y + 90, w, 300, 76, Color.WHITE, "sans");
+            JSONArray opts = cur.optJSONArray("opts");
+            String[] letters = {"أ", "ب", "ج", "د"};
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            for (int i = 0; i < opts.length(); i++) {
+                int oy = y + 430 + i * 175;
+                boolean correct = q.optBoolean("revealed") && i == cur.optInt("correct");
+                p.setColor(correct ? 0xFF16A34A : 0xFF1E3A5F);
+                cv.drawRoundRect(x + 20, oy, x + w - 20, oy + 150, 32, 32, p);
+                drawText(cv, letters[i] + " — " + opts.optString(i), x + 40, oy + 25, w - 80, 110, 56, Color.WHITE, "sans");
+            }
+            int left = q.optInt("timerLeft", q.optInt("timer", 30));
+            drawText(cv, "الوقت: " + left, x, y + h - 300, w, 90, 54, left <= 5 ? 0xFFFF6B6B : GOLD, "sans");
+            if (q.optBoolean("hintShown"))
+                drawText(cv, "تلميح: " + cur.optString("hint"), x, y + h - 210, w, 90, 48, SKY, "sans");
+            drawText(cv, "فريق ١: " + q.optInt("team1") + "    فريق ٢: " + q.optInt("team2"),
+                    x, y + h - 110, w, 90, 52, Color.WHITE, "sans");
+        }
+        void drawCharacter(Canvas cv, int x, int y, int w, int h, String expr) {
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            int cx = x + w / 2, cy = y + h / 2, rad = Math.min(w, h) / 2 - 10;
+            p.setColor(GOLD); cv.drawCircle(cx, cy, rad, p);
+            p.setColor(NAVY);
+            boolean sleep = expr.equals("ينام"), sad = expr.equals("حزين");
+            if (sleep) {
+                p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(10);
+                cv.drawLine(cx - rad / 2, cy - rad / 4, cx - rad / 6, cy - rad / 4, p);
+                cv.drawLine(cx + rad / 6, cy - rad / 4, cx + rad / 2, cy - rad / 4, p);
+            } else {
+                cv.drawCircle(cx - rad / 3, cy - rad / 4, rad / 9, p);
+                cv.drawCircle(cx + rad / 3, cy - rad / 4, rad / 9, p);
+            }
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(12); p.setStrokeCap(Paint.Cap.ROUND);
+            RectF mouth = new RectF(cx - rad / 2, cy - rad / 6, cx + rad / 2, cy + rad * 2 / 3);
+            if (sad) cv.drawArc(new RectF(cx - rad / 2, cy + rad / 6, cx + rad / 2, cy + rad), 200, 140, false, p);
+            else if (expr.equals("يفكر")) cv.drawLine(cx - rad / 3, cy + rad / 3, cx + rad / 3, cy + rad / 4, p);
+            else cv.drawArc(mouth, 20, 140, false, p);
+            p.setStyle(Paint.Style.FILL);
+        }
+        void drawText(Canvas cv, String text, int x, int y, int w, int h, int size, int color, String font) {
+            if (text == null || text.isEmpty() || w <= 0) return;
+            TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+            tp.setColor(color); tp.setTextSize(size);
+            tp.setTypeface("serif".equals(font) ? Typeface.SERIF
+                    : "mono".equals(font) ? Typeface.MONOSPACE
+                    : "custom".equals(font) && customFont != null ? customFont : Typeface.DEFAULT);
+            // Whole Arabic string in one layout: letters stay connected,
+            // diacritics intact, RTL handled by the platform shaper.
+            StaticLayout layout = StaticLayout.Builder
+                    .obtain(text, 0, text.length(), tp, Math.max(10, w))
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setLineSpacing(0, 1.25f)
+                    .build();
+            cv.save(); cv.translate(x, y + Math.max(0, (h - layout.getHeight()) / 2));
+            layout.draw(cv); cv.restore();
+        }
     }
 }
