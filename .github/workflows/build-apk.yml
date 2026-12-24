@@ -11,6 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,26 +24,30 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The default package list includes the removed "tools" package,
+          # which fails with cmdline-tools 16. Install only what build.sh needs.
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: Install Android platform and build tools
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Run protocol tests
+      - name: Run all tests
         run: |
           mkdir -p build/test-classes
-          javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/walibra/local/FrameCodec.java tests/FrameCodecTest.java
-          java -cp build/test-classes FrameCodecTest
+          javac -encoding UTF-8 -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
+          for test_file in tests/*Test.java; do
+            test_class="$(basename "$test_file" .java)"
+            echo "Running $test_class"
+            java -cp build/test-classes "$test_class"
+          done
 
       - name: Build APK
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
-        run: |
-          chmod +x build.sh
-          ./build.sh
+        run: bash build.sh
 
-      - name: Upload APK
+      - name: Verify APK
+        run: ls -lh build/WALIBRA.apk
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WALIBRA-local-apk
-          path: build/WALIBRA-local.apk
+          name: WALIBRA-APK
+          path: build/WALIBRA.apk
           if-no-files-found: error
