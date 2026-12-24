@@ -18,7 +18,7 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 echo "== compile resources =="
 "$BT/aapt2" compile --dir app/src/main/res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
-  --manifest app/src/main/AndroidManifest.xml \
+  --manifest app/src/main/AndroidManifest.xml -A app/src/main/assets \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
   "$OUT/res.zip"
 

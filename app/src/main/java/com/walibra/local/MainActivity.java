@@ -30,6 +30,22 @@ public class MainActivity extends Activity {
     static final int PORT = 47123;
     static final int STAGE_W = 1080, STAGE_H = 1920;
     static final int NAVY = 0xFF0B1F3A, SKY = 0xFF38BDF8, GOLD = 0xFFF5C542;
+    static final String[] FONT_FILES = {"Alexandria.ttf", "Almarai-Regular.ttf", "Amiri-Bold.ttf", "Amiri-Regular.ttf", "AmiriQuran.ttf", "ArefRuqaa-Regular.ttf", "BalooBhaijaan2.ttf", "Blaka-Regular.ttf", "Cairo.ttf", "Changa.ttf", "DejaVuSans.ttf", "DejaVuSansMono.ttf", "ElMessiri.ttf", "FreeMono.ttf", "FreeSerif.ttf", "Gulzar-Regular.ttf", "Harmattan-Regular.ttf", "IBMPlexSansArabic-Regular.ttf", "Jomhuria-Regular.ttf", "Katibeh-Regular.ttf", "Kufam.ttf", "Lalezar-Regular.ttf", "Lateef-Regular.ttf", "Lemonada.ttf", "Mada.ttf", "Marhey.ttf", "MarkaziText.ttf", "Mirza-Regular.ttf", "NotoKufiArabic.ttf", "NotoNaskhArabic.ttf", "NotoNastaliqUrdu.ttf", "NotoSansArabic.ttf", "Rakkas-Regular.ttf", "ReemKufi.ttf", "ReemKufiFun.ttf", "Rubik.ttf", "ScheherazadeNew.ttf", "Tajawal-Regular.ttf", "Vibes-Regular.ttf"};
+    final Map<String,Typeface> fontCache = new HashMap<>();
+    QuizEngine quizEngine = new QuizEngine();
+    final List<String> undoStack = new ArrayList<>(), redoStack = new ArrayList<>();
+    final List<String> phrases = new ArrayList<>(Arrays.asList("أهلًا وسهلًا بكم","شكرًا لدعمكم","اكتبوا إجاباتكم في التعليقات","نعود بعد لحظات","إلى اللقاء في بث قادم"));
+    final List<String> msgLog = new ArrayList<>(), questionQueue = new ArrayList<>();
+    boolean safeZones=false, locked=false;
+    Typeface fontFor(String font) {
+        if (font==null) return Typeface.DEFAULT;
+        if (font.endsWith(".ttf")) {
+            Typeface t=fontCache.get(font);
+            if(t==null){ try{t=Typeface.createFromAsset(getAssets(),"fonts/"+font);}catch(Exception e){t=Typeface.DEFAULT;} fontCache.put(font,t); }
+            return t;
+        }
+        return "serif".equals(font)?Typeface.SERIF:"mono".equals(font)?Typeface.MONOSPACE:"custom".equals(font)&&StageView.customFont!=null?StageView.customFont:Typeface.DEFAULT;
+    }
 
     enum Role { NONE, SENDER, RECEIVER, SINGLE }
     Role role = Role.NONE;
@@ -47,6 +63,7 @@ public class MainActivity extends Activity {
     final Object writeLock = new Object();
     volatile boolean connected = false, approved = false;
     String pairingCode = "", sessionToken = "", receiverIp = "";
+    SecureChannel secure; byte[] pairingSalt;
     long lastPongMs = 0;
     ExecutorService io = Executors.newCachedThreadPool();
     // Single writer: frames (scene/file chunks) must keep submission order.
@@ -185,6 +202,7 @@ public class MainActivity extends Activity {
     void buildPanel() {
         panel.removeAllViews();
         panel.addView(head(role == Role.SINGLE ? "وضع الجهاز الواحد" : "لوحة المرسل"));
+        if (role == Role.SENDER) { panel.addView(qrView()); panel.addView(label("امسح QR بالمستقبل — يحمل العنوان والرمز وملح التشفير. الاتصال مشفّر AES-GCM.",14)); }
         if (role == Role.SENDER) panel.addView(label("رمز الاقتران: " + pairingCode + "   عنوان هذا الجهاز: " + localIp() + "\nعلى المستقبل: أدخل العنوان والرمز، ثم وافق هنا. الاتصال محلي دون نت.", 16));
         LinearLayout r1 = row();
         r1.addView(btn("عرض الآن", v -> pushScene()));
@@ -209,7 +227,7 @@ public class MainActivity extends Activity {
         ra.addView(btn("+ نص", v -> addRegion("text")));
         ra.addView(btn("+ شكل", v -> addRegion("shape")));
         ra.addView(btn("+ شخصية", v -> addRegion("character")));
-        ra.addView(btn("+ رسم", v -> addRegion("draw")));
+        ra.addView(btn("+ رسم", v -> addRegion("draw"))); ra.addView(btn("+ فيديو حر", v -> addRegion("video"))); ra.addView(btn("+ ساعة", v -> addRegion("clock")));
         panel.addView(ra);
         LinearLayout ra2 = row();
         ra2.addView(btn("السابقة", v -> { selected--; syncPanel(); }));
@@ -227,7 +245,7 @@ public class MainActivity extends Activity {
         panel.addView(textInput);
         LinearLayout ra4 = row();
         ra4.addView(btn("تطبيق النص", v -> { JSONObject s = sel(); if (s != null) try { s.put("text", textInput.getText().toString()); } catch (Exception e) {} refresh(); }));
-        ra4.addView(btn("خط: نسخ/زخرفي", v -> cycleFont()));
+        ra4.addView(btn("الخط التالي من 39", v -> cycleFont())); ra4.addView(btn("اختر خطًا", v -> showFonts()));
         ra4.addView(btn("رسم باللمس", v -> { drawMode = !drawMode; toast(drawMode ? "ارسم على المعاينة بعد إخفاء التحكم" : "توقف الرسم"); }));
         panel.addView(ra4);
         seekX = seek(panel, "الموضع الأفقي", STAGE_W, v -> setSel("x", v));
@@ -306,6 +324,24 @@ public class MainActivity extends Activity {
         rp.addView(btn("اعرض الكود", v -> setCodeRegion(pyInput.getText().toString())));
         panel.addView(rp);
 
+        panel.addView(head("كل الأفكار — عبارات واستطلاع وعجلة ونتائج"));
+        LinearLayout rx1=row();
+        rx1.addView(btn("عبارة جاهزة",v->{String t=phrases.get((int)(System.currentTimeMillis()/1000)%phrases.size()); JSONObject s2=sel(); if(s2!=null)try{s2.put("text",t.replace("{الاسم}","صديقي").replace("{اليوم}",new java.text.SimpleDateFormat("EEEE",new Locale("ar")).format(new Date())));}catch(Exception e){} msgLog.add(t); refresh(); pushScene();}));
+        rx1.addView(btn("استطلاع",v->{try{JSONObject r=region("poll",60,500,960,700,"استطلاع: نعم 0 — لا 0",72); r.put("bg",0xFF1E3A5F); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
+        rx1.addView(btn("عجلة الحظ",v->{String[] n=textInput.getText().toString().split("[,،]"); String win=n.length>0?n[new SecureRandom().nextInt(n.length)].trim():"اكتب أسماء مفصولة بفاصلة"; try{JSONObject r=region("wheel",190,600,700,700,"🎉 "+win,72); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
+        panel.addView(rx1);
+        LinearLayout rx2=row();
+        rx2.addView(btn("مناطق آمنة",v->{safeZones=!safeZones; refresh();}));
+        rx2.addView(btn("تراجع",v->{if(!undoStack.isEmpty()){redoStack.add(scene.toString()); try{scene=sanitizeScene(new JSONObject(undoStack.remove(undoStack.size()-1)));}catch(Exception e){} refresh(); pushScene();}}));
+        rx2.addView(btn("حفظ نسخة للتراجع",v->{undoStack.add(scene.toString()); toast("حُفظت نسخة");}));
+        rx2.addView(btn("قلوب/تصفيق",v->{try{scene.put("effect","❤️ 👏 ⭐"); scene.put("effectAt",System.currentTimeMillis());}catch(Exception e){} refresh(); pushScene();}));
+        panel.addView(rx2);
+        LinearLayout rx3=row();
+        rx3.addView(btn("شريط داعمين",v->{try{JSONObject r=region("ticker",0,1680,1080,170,"شكرًا للداعمين: "+textInput.getText(),56); r.put("bg",0xFF7C3AED); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
+        rx3.addView(btn("خلفية متحركة/لون",v->{int[] bgs={NAVY,0xFF111827,0xFF14532D,0xFF7C2D12,0xFF581C87}; try{scene.put("bg",bgs[(int)(System.currentTimeMillis()/1000)%bgs.length]);}catch(Exception e){} refresh(); pushScene();}));
+        rx3.addView(btn("شكل هندسي",v->{addRegion("shape"); JSONObject s2=sel(); String[] sh={"round","circle"}; try{s2.put("shape",sh[(int)(System.currentTimeMillis()/1000)%2]);}catch(Exception e){} refresh();}));
+        rx3.addView(btn("سبورة",v->{try{scene.put("bg",0xFF14532D); JSONObject r=region("draw",40,200,1000,1400,"",60); regions().put(r); selected=regions().length()-1; drawMode=true;}catch(Exception e){} refresh(); pushScene();}));
+        panel.addView(rx3);
         panel.addView(head("الأداء والفحص والمشهد"));
         LinearLayout rpf = row();
         rpf.addView(btn("الأداء: " + perfMode, v -> cyclePerf((Button) v)));
@@ -317,8 +353,27 @@ public class MainActivity extends Activity {
         rex.addView(btn("استيراد مشهد", v -> importScene()));
         rex.addView(btn("استيراد خط", v -> pickFile(4)));
         panel.addView(rex);
-        panel.addView(label("الخطوط: خطوط النظام العربية الآن؛ خطوط Typewriter Studio الـ39 لا تُضمّن قبل سجل تراخيص لكل خط، ويمكن استيراد خطك بنفسك. لا إعلانات في المسرح أبدًا.", 13));
+        panel.addView(label("الخطوط الـ39 مضمّنة مع رخصها في assets/licenses، والمعاينة مطابقة على الجهازين. لا إعلانات في المسرح أبدًا.", 13));
         syncPanel();
+    }
+    View qrView() {
+        View v = new View(this) {
+            boolean[][] m;
+            @Override protected void onDraw(Canvas cv) {
+                super.onDraw(cv);
+                try {
+                    if (m == null) m = QrCodec.encodePairingMatrix(localIp(), PORT, pairingCode, pairingSalt);
+                    int n = m.length, size = Math.min(getWidth(), getHeight());
+                    float cell = size / (float)(n + 8);
+                    Paint p = new Paint(); p.setColor(Color.WHITE); cv.drawRect(0,0,size,size,p);
+                    p.setColor(Color.BLACK);
+                    for (int y=0;y<n;y++) for (int x=0;x<n;x++) if (m[y][x])
+                        cv.drawRect((x+4)*cell,(y+4)*cell,(x+5)*cell,(y+5)*cell,p);
+                } catch (Exception e) {}
+            }
+        };
+        v.setLayoutParams(new LinearLayout.LayoutParams(640,640));
+        return v;
     }
     SeekBar seek(LinearLayout parent, String label, int max, java.util.function.IntConsumer c) {
         parent.addView(label(label, 13));
@@ -372,12 +427,17 @@ public class MainActivity extends Activity {
     }
     void cycleFont() {
         JSONObject s = sel(); if (s == null) return;
-        String[] f = {"sans", "serif", "mono", "custom"};
-        try {
-            int idx = Arrays.asList(f).indexOf(s.optString("font", "sans"));
-            s.put("font", f[(idx + 1) % f.length]); toast("الخط: " + s.optString("font"));
-        } catch (Exception e) {}
-        refresh();
+        String cur=s.optString("font","sans"); int idx=Arrays.asList(FONT_FILES).indexOf(cur);
+        String next=FONT_FILES[(idx+1)%FONT_FILES.length];
+        try{s.put("font",next);}catch(Exception e){}
+        toast("الخط "+(Arrays.asList(FONT_FILES).indexOf(next)+1)+"/39: "+next.replace(".ttf",""));
+        refresh(); pushScene();
+    }
+    void showFonts() {
+        String[] names=new String[FONT_FILES.length];
+        for(int i=0;i<names.length;i++) names[i]=(i+1)+". "+FONT_FILES[i].replace(".ttf","");
+        new AlertDialog.Builder(this).setTitle("خطوط Typewriter Studio الـ39 — معاينة عند الاختيار")
+          .setItems(names,(d,w)->{JSONObject s=sel(); if(s!=null)try{s.put("font",FONT_FILES[w]);}catch(Exception e){} refresh(); pushScene();}).show();
     }
 
     // ---------- templates ----------
@@ -433,7 +493,17 @@ public class MainActivity extends Activity {
         } catch (Exception e) {}
         refresh();
     }
+    void syncQuizEngine() {
+        try {
+            quizEngine = new QuizEngine();
+            JSONArray qs = quiz().getJSONArray("questions");
+            for (int i=0;i<qs.length();i++){JSONObject c=qs.getJSONObject(i); List<String> o=new ArrayList<>(); JSONArray oa=c.getJSONArray("opts"); for(int j=0;j<oa.length();j++)o.add(oa.optString(j)); quizEngine.addQuestion(new QuizEngine.Question(c.optString("q"),o,c.optInt("correct"),c.optString("hint"),c.optInt("points",10)));}
+            quizEngine.addTeam("فريق ١"); quizEngine.addTeam("فريق ٢");
+            quizEngine.goTo(clamp(quiz().optInt("idx"),0,Math.max(0,qs.length()-1)));
+        } catch(Exception e){}
+    }
     void quizCmd(String cmd) {
+        syncQuizEngine();
         JSONObject q = quiz();
         try {
             int n = q.getJSONArray("questions").length();
@@ -442,8 +512,8 @@ public class MainActivity extends Activity {
                 case "timer": quizTimerSec = q.optInt("timer", 30); quizTimerRun = true; break;
                 case "hint": q.put("hintShown", true); break;
                 case "reveal": q.put("revealed", true); quizTimerRun = false; tone(); break;
-                case "p1": q.put("team1", q.optInt("team1") + 10); break;
-                case "p2": q.put("team2", q.optInt("team2") + 10); break;
+                case "p1": quizEngine.awardCurrentQuestionTo("فريق ١"); q.put("team1", q.optInt("team1") + 10); break;
+                case "p2": quizEngine.awardCurrentQuestionTo("فريق ٢"); q.put("team2", q.optInt("team2") + 10); break;
             }
             q.put("timerLeft", quizTimerSec);
         } catch (Exception e) {}
@@ -483,9 +553,12 @@ public class MainActivity extends Activity {
             }
             int w = root.getWidth(), h = root.getHeight();
             float sc = Math.min(w / (float) STAGE_W, h / (float) STAGE_H);
-            int vw = (int) (960 * sc), vh = (int) (760 * sc);
-            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(vw, vh);
-            p.leftMargin = (w - vw) / 2; p.topMargin = (int) (520 * sc) + (h - (int) (STAGE_H * sc)) / 2;
+            JSONObject vr=null; JSONArray rr=regions();
+            for(int i=0;i<rr.length();i++) if("video".equals(rr.optJSONObject(i).optString("type"))) vr=rr.optJSONObject(i);
+            int vx=vr==null?60:vr.optInt("x"), vy=vr==null?520:vr.optInt("y"), vw0=vr==null?960:vr.optInt("w"), vh0=vr==null?760:vr.optInt("h");
+            int vw=(int)(vw0*sc), vh=(int)(vh0*sc);
+            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(Math.max(10,vw), Math.max(10,vh));
+            p.leftMargin=(int)((w-STAGE_W*sc)/2+vx*sc); p.topMargin=(int)((h-STAGE_H*sc)/2+vy*sc);
             videoView.setLayoutParams(p);
             if (v.optInt("pos") != lastVideoSeek) { lastVideoSeek = v.optInt("pos"); if (lastVideoSeek > 0) videoView.seekTo(lastVideoSeek); }
             if (v.optBoolean("playing")) videoView.start(); else videoView.pause();
@@ -616,7 +689,7 @@ public class MainActivity extends Activity {
     void startSingle() { role = Role.SINGLE; buildStageUi(true); setStatus("جهاز واحد — الجدولة تعمل وحدها، والزر العائم للتحكم"); }
     void startSender() {
         role = Role.SENDER;
-        pairingCode = String.format(Locale.US, "%06d", new SecureRandom().nextInt(1000000)); failedPairings = 0;
+        pairingCode = String.format(Locale.US, "%06d", new SecureRandom().nextInt(1000000)); failedPairings = 0; pairingSalt = derivedSalt(pairingCode); // QR يحمله، والإدخال اليدوي يشتقه من الرمز
         buildStageUi(true);
         setStatus("مرسل — بانتظار المستقبل على الشبكة المحلية");
         io.execute(() -> {
@@ -637,6 +710,10 @@ public class MainActivity extends Activity {
         ipInput = input("عنوان المرسل مثال 192.168.43.1", getPreferences(MODE_PRIVATE).getString("lastIp", ""));
         codeInput = input("رمز الاقتران ٦ أرقام", "");
         l.addView(ipInput); l.addView(codeInput);
+        l.addView(bigBtn("امسح QR من المرسل", v -> {
+            Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+            try { startActivityForResult(i, 99); } catch (Exception e) { toast("لا كاميرا متاحة، أدخل يدويًا"); }
+        }));
         l.addView(bigBtn("اتصل بالمرسل", v -> connectReceiver()));
         l.addView(bigBtn("رجوع", v -> showHome()));
         setContentView(l);
@@ -671,14 +748,17 @@ public class MainActivity extends Activity {
             pout = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
             if (!isSender) {
                 socket = s; in = pin; out = pout;
+                if (pairingSalt == null) pairingSalt = derivedSalt(pairingCode);
+                secure = SecureChannel.responder(pairingCode.toCharArray(), pairingSalt);
                 String nonce = UUID.randomUUID().toString().substring(0, 8);
                 JSONObject hello = msg("hello", pairingCode);
                 try { hello.put("nonce", nonce); hello.put("token", sessionToken); } catch (Exception e) {}
                 sendJson(hello);
                 setStatus("رقم التحقق: " + FrameCodec.verificationNumber(pairingCode, nonce) + " — وافق على المرسل");
             }
+            if (isSender) secure = SecureChannel.initiator(pairingCode.toCharArray(), pairingSalt);
             String frame;
-            while ((frame = FrameCodec.readFrame(pin)) != null) {
+            while ((frame = secure.readSealedFrame(pin)) != null) {
                 JSONObject m = new JSONObject(frame);
                 String type = m.optString("type");
                 if (isSender && !authed) {
@@ -778,7 +858,7 @@ public class MainActivity extends Activity {
                         try { data = Base64.decode(m.optString("body"), Base64.DEFAULT); }
                         catch (Exception e) { receivingFile = false; break; }
                         receivedFileBytes += data.length;
-                        if (receivedFileBytes > 60L * 1024 * 1024) { receivingFile = false; setStatus("رُفض ملف أكبر من 60MB"); break; }
+                        if (receivedFileBytes > 120L * 1024 * 1024) { receivingFile = false; setStatus("رُفض ملف أكبر من 120MB"); break; }
                         try (FileOutputStream fos = new FileOutputStream(videoFile, true)) { fos.write(data); }
                         break;
                     }
@@ -873,12 +953,19 @@ public class MainActivity extends Activity {
         try { m.put("type", type); m.put("body", body); } catch (Exception e) {}
         return m;
     }
+    static byte[] derivedSalt(String code) {
+        try { return Arrays.copyOf(java.security.MessageDigest.getInstance("SHA-256")
+            .digest(("WALIBRA-salt:"+code).getBytes(StandardCharsets.UTF_8)), 16); }
+        catch (Exception e) { return new byte[16]; }
+    }
     void sendJsonTo(DataOutputStream target, JSONObject m) {
         if (target == null) return;
         String payload = m.toString();
+        SecureChannel sc = secure;
         writer.execute(() -> {
             synchronized (writeLock) {
-                try { FrameCodec.writeFrame(target, payload); } catch (Exception e) {}
+                try { if (sc != null) sc.writeSealedFrame(target, payload); else FrameCodec.writeFrame(target, payload); }
+                catch (Exception e) {}
             }
         });
     }
@@ -914,7 +1001,20 @@ public class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null) return;
+        if (req == 99) {
+            try {
+                Bitmap bmp = (Bitmap) data.getExtras().get("data");
+                int w=bmp.getWidth(), h=bmp.getHeight(); int[] lum=new int[w*h];
+                for(int y=0;y<h;y++)for(int x=0;x<w;x++){int c=bmp.getPixel(x,y); lum[y*w+x]=(Color.red(c)+Color.green(c)+Color.blue(c))/3;}
+                QrCodec.PairingInfo info = QrCodec.parsePairing(QrCodec.decodeGrayscale(lum,w,h));
+                ipInput.setText(info.host()); codeInput.setText(info.code());
+                if (info.hasSalt()) pairingSalt = info.salt();
+                toast("قُرئ QR — اضغط اتصل بالمرسل");
+            } catch (Exception e) { toast("تعذر قراءة QR، قرّب الكاميرا وحاول أو أدخل يدويًا"); }
+            return;
+        }
+        if (data.getData() == null) return;
         Uri uri = data.getData();
         io.execute(() -> {
             try {
@@ -946,7 +1046,7 @@ public class MainActivity extends Activity {
                     String ext = req == 2 ? ".mp4" : ".mp3";
                     File f = new File(getCacheDir(), "walibra_media_local" + ext);
                     copyUri(uri, f);
-                    if (f.length() > 60L * 1024 * 1024) { toast("الملف أكبر من 60MB، اختر نسخة أخف"); return; }
+                    if (f.length() > 120L * 1024 * 1024) { toast("الملف أكبر من 120MB، اختر نسخة أخف"); return; }
                     videoFile = f;
                     ui.post(() -> {
                         try { scene.optJSONObject("video").put("name", f.getName()); scene.optJSONObject("video").put("playing", true); } catch (Exception e) {}
@@ -964,7 +1064,7 @@ public class MainActivity extends Activity {
             byte[] buf = new byte[65536]; int n;
             while ((n = is.read(buf)) > 0) {
                 total += n;
-                if (total > 60L * 1024 * 1024) throw new IOException("file too large");
+                if (total > 120L * 1024 * 1024) throw new IOException("file too large");
                 fos.write(buf, 0, n);
             }
         }
@@ -1080,6 +1180,14 @@ public class MainActivity extends Activity {
                 if (!reg.optBoolean("visible", true) || !timelineVisible(reg)) continue;
                 drawRegion(cv, reg);
             }
+            if (safeZones && role != Role.RECEIVER) {
+                Paint zp=new Paint(); zp.setColor(0x88FF0000); zp.setStyle(Paint.Style.STROKE); zp.setStrokeWidth(6);
+                cv.drawRect(0,1500,760,1920,zp); cv.drawRect(880,900,1080,1750,zp); cv.drawRect(0,0,1080,180,zp);
+                drawText(cv,"مناطق تيك توك الآمنة",60,60,960,100,44,0xFFFF6B6B,"sans");
+            }
+            String fx=scene.optString("effect","");
+            if(!fx.isEmpty() && System.currentTimeMillis()-scene.optLong("effectAt")<4000)
+                drawText(cv,fx,60,300,960,300,150,GOLD,"sans");
             cv.restore();
         }
         void drawRegion(Canvas cv, JSONObject r) {
@@ -1135,6 +1243,10 @@ public class MainActivity extends Activity {
                     break;
                 }
                 case "quiz": drawQuiz(cv, x, y, w, h); break;
+                case "video": drawText(cv,"🎬 فيديو",x,y,w,h,56,SKY,"sans"); break;
+                case "clock": drawText(cv,new java.text.SimpleDateFormat("HH:mm:ss",Locale.US).format(new Date()),x,y,w,h,r.optInt("size",90),GOLD,"mono"); break;
+                case "poll": drawText(cv,r.optString("text"),x,y,w,h,r.optInt("size",60),Color.WHITE,r.optString("font")); break;
+                case "wheel": { p.setColor(GOLD); cv.drawCircle(x+w/2,y+h/2,Math.min(w,h)/2-10,p); drawText(cv,r.optString("text"),x,y,w,h,64,NAVY,"sans"); break; }
                 case "counter": {
                     long t = Math.max(0, 60 - (System.currentTimeMillis() - sceneStartMs) / 1000);
                     drawText(cv, String.valueOf(t), x, y, w, h, r.optInt("size", 200), GOLD, "sans");
@@ -1200,9 +1312,7 @@ public class MainActivity extends Activity {
             if (text == null || text.isEmpty() || w <= 0) return;
             TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG);
             tp.setColor(color); tp.setTextSize(size);
-            tp.setTypeface("serif".equals(font) ? Typeface.SERIF
-                    : "mono".equals(font) ? Typeface.MONOSPACE
-                    : "custom".equals(font) && customFont != null ? customFont : Typeface.DEFAULT);
+            tp.setTypeface(fontFor(font));
             // Whole Arabic string in one layout: letters stay connected,
             // diacritics intact, RTL handled by the platform shaper.
             StaticLayout layout = StaticLayout.Builder

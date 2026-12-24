@@ -1,0 +1,314 @@
+[
+  {
+    "ar": "آلة كاتبة عربية",
+    "en": "DejaVu Sans Mono",
+    "file": "DejaVuSansMono.ttf",
+    "source": "bundled in Typewriter Studio",
+    "license": "DejaVu/Bitstream Vera free license",
+    "bytes": 343140
+  },
+  {
+    "ar": "ديجافو سانس",
+    "en": "DejaVu Sans",
+    "file": "DejaVuSans.ttf",
+    "source": "bundled in Typewriter Studio",
+    "license": "DejaVu/Bitstream Vera free license",
+    "bytes": 759720
+  },
+  {
+    "ar": "نسخ كلاسيكي",
+    "en": "FreeSerif",
+    "file": "FreeSerif.ttf",
+    "source": "bundled in Typewriter Studio",
+    "license": "GNU GPL v3 with font-embedding exception (GNU FreeFont)",
+    "bytes": 3686360
+  },
+  {
+    "ar": "فري مونو",
+    "en": "FreeMono",
+    "file": "FreeMono.ttf",
+    "source": "bundled in Typewriter Studio",
+    "license": "GNU GPL v3 with font-embedding exception (GNU FreeFont)",
+    "bytes": 1126964
+  },
+  {
+    "ar": "كوفي · ريم",
+    "en": "Kufi · Reem",
+    "file": "ReemKufi.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/reemkufi/ReemKufi%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 127152
+  },
+  {
+    "ar": "كوفي · نوتو",
+    "en": "Kufi · Noto",
+    "file": "NotoKufiArabic.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/notokufiarabic/NotoKufiArabic%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 434204
+  },
+  {
+    "ar": "عثماني · أميري قرآن",
+    "en": "Uthmani · Amiri Quran",
+    "file": "AmiriQuran.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amiriquran/AmiriQuran-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 136920
+  },
+  {
+    "ar": "عثماني · شهرزاد",
+    "en": "Uthmani · Scheherazade",
+    "file": "ScheherazadeNew.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/scheherazadenew/ScheherazadeNew-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 331504
+  },
+  {
+    "ar": "نسخ · نوتو",
+    "en": "Naskh · Noto",
+    "file": "NotoNaskhArabic.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 307592
+  },
+  {
+    "ar": "نسخ · أميري",
+    "en": "Naskh · Amiri",
+    "file": "Amiri-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 431116
+  },
+  {
+    "ar": "نسخ · أميري عريض",
+    "en": "Naskh · Amiri Bold",
+    "file": "Amiri-Bold.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 413480
+  },
+  {
+    "ar": "نسخ · لطيف",
+    "en": "Naskh · Lateef",
+    "file": "Lateef-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/lateef/Lateef-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 241092
+  },
+  {
+    "ar": "نسخ · هرمتان",
+    "en": "Naskh · Harmattan",
+    "file": "Harmattan-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/harmattan/Harmattan-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 573500
+  },
+  {
+    "ar": "نسخ · مركزي",
+    "en": "Naskh · Markazi",
+    "file": "MarkaziText.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/markazitext/MarkaziText%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 296896
+  },
+  {
+    "ar": "رقعة · عارف",
+    "en": "Ruqaa · Aref",
+    "file": "ArefRuqaa-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/arefruqaa/ArefRuqaa-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 110696
+  },
+  {
+    "ar": "ثلث (قريب) · ميرزا",
+    "en": "Thuluth-like · Mirza",
+    "file": "Mirza-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/mirza/Mirza-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 177820
+  },
+  {
+    "ar": "ديواني (قريب) · كاتبة",
+    "en": "Diwani-like · Katibeh",
+    "file": "Katibeh-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/katibeh/Katibeh-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 189124
+  },
+  {
+    "ar": "ديواني جلي (قريب) · رقّاص",
+    "en": "Jali Diwani-like · Rakkas",
+    "file": "Rakkas-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rakkas/Rakkas-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 146824
+  },
+  {
+    "ar": "طغراء وإجازة (قريب) · فايبز",
+    "en": "Tughra / Ijaza-like · Vibes",
+    "file": "Vibes-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/vibes/Vibes-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 78412
+  },
+  {
+    "ar": "تعليق · نوتو نستعليق",
+    "en": "Taliq · Noto Nastaliq",
+    "file": "NotoNastaliqUrdu.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/notonastaliqurdu/NotoNastaliqUrdu%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 690304
+  },
+  {
+    "ar": "نستعليق · گلزار",
+    "en": "Nastaliq · Gulzar",
+    "file": "Gulzar-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/gulzar/Gulzar-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 963496
+  },
+  {
+    "ar": "كوفي · كوفام",
+    "en": "Kufi · Kufam",
+    "file": "Kufam.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/kufam/Kufam%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 428544
+  },
+  {
+    "ar": "كوفي · ريم فن",
+    "en": "Kufi · Reem Fun",
+    "file": "ReemKufiFun.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/reemkufifun/ReemKufiFun%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 176328
+  },
+  {
+    "ar": "كوفي زخرفي · بلاكا",
+    "en": "Kufi deco · Blaka",
+    "file": "Blaka-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/blaka/Blaka-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 58104
+  },
+  {
+    "ar": "حر · لاليزار",
+    "en": "Free · Lalezar",
+    "file": "Lalezar-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/lalezar/Lalezar-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 290016
+  },
+  {
+    "ar": "حر · جمهورية",
+    "en": "Free · Jomhuria",
+    "file": "Jomhuria-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/jomhuria/Jomhuria-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 172276
+  },
+  {
+    "ar": "حر · ليمونادا",
+    "en": "Free · Lemonada",
+    "file": "Lemonada.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/lemonada/Lemonada%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 189204
+  },
+  {
+    "ar": "حر · مرحى",
+    "en": "Free · Marhey",
+    "file": "Marhey.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/marhey/Marhey%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 198704
+  },
+  {
+    "ar": "حر · المسيري",
+    "en": "Free · El Messiri",
+    "file": "ElMessiri.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/elmessiri/ElMessiri%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 138664
+  },
+  {
+    "ar": "القاهرة",
+    "en": "Cairo",
+    "file": "Cairo.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 599548
+  },
+  {
+    "ar": "تجوّل",
+    "en": "Tajawal",
+    "file": "Tajawal-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/tajawal/Tajawal-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 60364
+  },
+  {
+    "ar": "المراعي",
+    "en": "Almarai",
+    "file": "Almarai-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/almarai/Almarai-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 152824
+  },
+  {
+    "ar": "تشانغا",
+    "en": "Changa",
+    "file": "Changa.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/changa/Changa%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 132140
+  },
+  {
+    "ar": "مدى",
+    "en": "Mada",
+    "file": "Mada.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/mada/Mada%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 181408
+  },
+  {
+    "ar": "نوتو سانس عربي",
+    "en": "Noto Sans Arabic",
+    "file": "NotoSansArabic.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 844676
+  },
+  {
+    "ar": "آي بي إم بلكس",
+    "en": "IBM Plex Arabic",
+    "file": "IBMPlexSansArabic-Regular.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 235924
+  },
+  {
+    "ar": "حر · بالو",
+    "en": "Free · Baloo Bhaijaan",
+    "file": "BalooBhaijaan2.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/baloobhaijaan2/BalooBhaijaan2%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 285508
+  },
+  {
+    "ar": "الإسكندرية",
+    "en": "Alexandria",
+    "file": "Alexandria.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/alexandria/Alexandria%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 332488
+  },
+  {
+    "ar": "روبيك",
+    "en": "Rubik Arabic",
+    "file": "Rubik.ttf",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubik/Rubik%5Bwght%5D.ttf",
+    "license": "SIL OFL 1.1",
+    "bytes": 359804
+  }
+]
