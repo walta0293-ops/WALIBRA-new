@@ -35,11 +35,12 @@ jobs:
       - name: Run all tests
         run: |
           mkdir -p build/test-classes
-          javac -encoding UTF-8 -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          javac -encoding UTF-8 -cp "$ANDROID_JAR" -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
           for test_file in tests/*Test.java; do
             test_class="$(basename "$test_file" .java)"
             echo "Running $test_class"
-            java -cp build/test-classes "$test_class"
+            java -cp "build/test-classes:$ANDROID_JAR" "$test_class"
           done
       - name: Build APK
         run: bash build.sh
