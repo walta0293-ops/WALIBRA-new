@@ -5,49 +5,130 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONHASHSEED: '0'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  code-tests:
+    name: Code tests (generated assets only, NO apk)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v4.9.1
         with:
           distribution: temurin
           java-version: '17'
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v3.2.2
         with:
-          # The default package list includes the removed "tools" package,
-          # which fails with cmdline-tools 16. Install only what build.sh needs.
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: '3.12'
-      - name: Generate bundled assets
+          python-version: '3.12.7'
+      - name: Generate procedural assets (both generators)
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install Pillow numpy
-          python tools/generate_bundled_assets.py
-      - name: Run all tests
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m pip install --only-binary=:all: "pillow==10.2.0" "numpy==1.26.4"
+          python3 tools/generate_assets.py
+          python3 tools/generate_bundled_assets.py
+      - name: Verify generated assets (INCOMPLETE pack, no apk)
+        run: python3 tools/verify_assets.py --generated-only
+      - name: Run all tests (generated-only asset mode)
+        env:
+          WALIBRA_ASSETS_MODE: generated-only
         run: |
           mkdir -p build/test-classes
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
-          javac -encoding UTF-8 -cp "$ANDROID_JAR" -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
+          javac -encoding UTF-8 -cp "$ANDROID_HOME/platforms/android-34/android.jar" -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
           for test_file in tests/*Test.java; do
             test_class="$(basename "$test_file" .java)"
             echo "Running $test_class"
-            java -cp "build/test-classes:$ANDROID_JAR" "$test_class"
+            java -cp "build/test-classes:$ANDROID_HOME/platforms/android-34/android.jar" "$test_class"
           done
+  build-apk:
+    name: Build full APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3.2.2
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.7'
+      - name: Generate procedural assets (both generators)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m pip install --only-binary=:all: "pillow==10.2.0" "numpy==1.26.4"
+          python3 tools/generate_assets.py
+          python3 tools/generate_bundled_assets.py
+      - name: Restore 39 fonts + licenses from release pack
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/walibra-fonts-licenses.zip" "https://github.com/walta0293-ops/WALIBRA-new/releases/download/fonts-v1/walibra-fonts-licenses.zip"
+          echo "b88ed4ec60bfefbc71b889146eefe59f33838c2e781b9db128167ea16b501e88  $RUNNER_TEMP/walibra-fonts-licenses.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/walibra-fonts-licenses.zip" app/src/main/assets
+      - name: Verify FULL asset pack (39 fonts + licenses)
+        run: python3 tools/verify_assets.py
+      - name: Run all tests (strict full-pack mode)
+        run: |
+          mkdir -p build/test-classes
+          javac -encoding UTF-8 -cp "$ANDROID_HOME/platforms/android-34/android.jar" -sourcepath app/src/main/java -d build/test-classes tests/*Test.java
+          for test_file in tests/*Test.java; do
+            test_class="$(basename "$test_file" .java)"
+            echo "Running $test_class"
+            java -cp "build/test-classes:$ANDROID_HOME/platforms/android-34/android.jar" "$test_class"
+          done
+      - name: Prepare signing keystore
+        env:
+          WALIBRA_KEYSTORE_BASE64: ${{ secrets.WALIBRA_KEYSTORE_BASE64 }}
+          SECRET_KEY_ALIAS: ${{ secrets.WALIBRA_KEY_ALIAS }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.WALIBRA_KEYSTORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.WALIBRA_KEY_PASSWORD }}
+        run: |
+          if [ -n "$WALIBRA_KEYSTORE_BASE64" ]; then
+            printf '%s' "$WALIBRA_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/walibra.keystore"
+            chmod 600 "$RUNNER_TEMP/walibra.keystore"
+            echo "WALIBRA_KEYSTORE=$RUNNER_TEMP/walibra.keystore" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEYSTORE_PASSWORD=$SECRET_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEY_PASSWORD=${SECRET_KEY_PASSWORD:-$SECRET_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No fixed signing secret; ephemeral CI keystore. CI APK installs fresh, not as upgrade over another key."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/walibra.keystore" -storepass android -keypass android -alias walibra-ci -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=WALIBRA CI,O=WALIBRA,C=YE" >/dev/null 2>&1
+            chmod 600 "$RUNNER_TEMP/walibra.keystore"
+            echo "WALIBRA_KEYSTORE=$RUNNER_TEMP/walibra.keystore" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEY_ALIAS=walibra-ci" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "WALIBRA_KEY_PASSWORD=android" >> "$GITHUB_ENV"
+          fi
       - name: Build APK
+        env:
+          WALIBRA_REQUIRE_FIXED_SIGNING: '1'
         run: bash build.sh
-      - name: Verify APK
-        run: ls -lh build/WALIBRA-local.apk
+      - name: Verify APK contents and signature
+        run: |
+          python3 tools/verify_assets.py --apk build/WALIBRA-local.apk
+          ls -lh build/WALIBRA-local.apk
+          sha256sum build/WALIBRA-local.apk
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WALIBRA-APK
           path: build/WALIBRA-local.apk
