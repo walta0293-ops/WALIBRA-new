@@ -172,7 +172,7 @@ public class MiniPythonTest {
         expectContains("syntax error", "x = ", "خطأ في السطر 1");
         expectContains("missing colon", "if True\n    print(1)", "ينقص «:»");
         expectContains("bad indentation", "if True:\nprint(1)", "كتلة مُزاحة");
-        expectContains("import unsupported", "import os", "غير مدعومة");
+        expectContains("import unsupported", "import subprocess", "غير مدعومة");
         expect("list literal", "x = [1, 2]\nprint(x)", "[1, 2]\n");
         expectContains("input without predefined inputs", "x = input()", "غير مدعومة");
         expectContains("type error", "print('a' - 1)", "خطأ في السطر 1");
@@ -302,8 +302,10 @@ public class MiniPythonTest {
         expect("import time virtual",
                 "import time\nprint(time.time())\ntime.sleep(2.5)\nprint(time.time(), time.monotonic())",
                 "0.0\n2.5 2.5\n");
-        expectContains("import os still blocked", "import os", "غير مدعومة");
-        expectContains("from os import blocked", "from os import path", "غير مدعومة");
+        expect("import os safe virtual", "import os\nprint(os.name, os.getcwd())",
+                "posix /virtual\n");
+        expect("from os import path safe",
+                "from os import path\nprint(path.join('a', 'b'))", "a/b\n");
 
         // --- classes ---
         expect("class init method str",
@@ -572,8 +574,8 @@ public class MiniPythonTest {
         expect("number and str extra methods",
                 "print((5).bit_length(), (3.0).is_integer(), 'Ab'.casefold())\nprint('hello'.removeprefix('he'), 'x'.encode())",
                 "3 True ab\nllo b'x'\n");
-        expectContains("os import blocked",
-                "import os", "غير مدعومة");
+        expectContains("os system blocked",
+                "import os\nos.system('ls')", "غير مسموحة");
         expectContains("native dunder blocked",
                 "from collections import Counter\nprint(Counter.__class__)", "ليس فيها");
         expect("isinstance native types",
@@ -582,6 +584,104 @@ public class MiniPythonTest {
         expect("from import star json",
                 "from json import dumps, loads\nprint(loads(dumps({'a': 1})))",
                 "{'a': 1}\n");
+
+
+        // ---- generators / walrus / match / async / dataclasses / typing ----
+        expect("generator yield list next",
+                "def g():\n    yield 1\n    yield 2\nit = g()\nprint(next(it), list(it))",
+                "1 [2]\n");
+        expect("generator lazy send return value",
+                "def g():\n    print('start')\n    x = yield 1\n    print('got', x)\n    return 99\nit = g()\nprint('created')\nprint(next(it))\ntry:\n    it.send('hi')\nexcept StopIteration as e:\n    print('stop', e.value)",
+                "created\nstart\n1\ngot hi\nstop 99\n");
+        expect("generator yield from",
+                "def sub():\n    yield 1\n    return 7\ndef outer():\n    r = yield from sub()\n    yield r\n    yield from [8, 9]\nprint(list(outer()))",
+                "[1, 7, 8, 9]\n");
+        expect("generator throw close finally",
+                "def g():\n    try:\n        yield 1\n    except ValueError:\n        yield 2\nit = g()\nprint(next(it), it.throw(ValueError('x')))\ndef h():\n    try:\n        yield 1\n    finally:\n        print('cleanup')\nit2 = h()\nprint(next(it2))\nit2.close()\nprint('closed')",
+                "1 2\n1\ncleanup\nclosed\n");
+        expect("generator infinite bounded by next",
+                "def count():\n    n = 0\n    while True:\n        yield n\n        n += 1\nit = count()\nprint(next(it), next(it), next(it))",
+                "0 1 2\n");
+        expectContains("generator infinite list bounded",
+                "def g():\n    while True:\n        yield 1\nprint(list(g()))",
+                "حد");
+        expect("walrus if while comprehension",
+                "data = [1, 2, 3, 4]\nif (n := len(data)) > 2:\n    print(n)\nprint([y for x in data if (y := x * 10) > 20])\nprint(y)\nwhile (n := len(data)) > 2:\n    data.pop()\nprint(n, data)",
+                "4\n[30, 40]\n40\n2 [1, 2]\n");
+        expect("match literal or wildcard",
+                "def f(x):\n    match x:\n        case 1:\n            return 'one'\n        case 2 | 3:\n            return 'two-three'\n        case _:\n            return 'other'\nprint(f(1), f(3), f(9))",
+                "one two-three other\n");
+        expect("match sequence mapping guard as",
+                "def f(v):\n    match v:\n        case [x, *rest] if x > 0:\n            return (x, rest)\n        case {'a': a, **rest}:\n            return (a, rest)\n        case str() as s:\n            return 'str:' + s\n        case _:\n            return 'other'\nprint(f([1, 2, 3]), f({'a': 1, 'b': 2}), f('hi'), f(3.5))",
+                "(1, [2, 3]) (1, {'b': 2}) str:hi other\n");
+        expect("match class pattern dataclass",
+                "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int\n    y: int\nmatch P(1, 2):\n    case P(1, y):\n        print('one', y)\n    case P(x=x):\n        print(x)",
+                "one 2\n");
+        expect("match enum value pattern",
+                "from enum import Enum\nclass C(Enum):\n    RED = 1\n    BLUE = 2\nmatch C.BLUE:\n    case C.RED:\n        print('red')\n    case C.BLUE:\n        print('blue')",
+                "blue\n");
+        expect("async await run sleep",
+                "import asyncio\nasync def f():\n    await asyncio.sleep(0)\n    return 42\nprint(asyncio.run(f()))",
+                "42\n");
+        expect("async gather create task",
+                "import asyncio\nasync def add(a, b):\n    await asyncio.sleep(0.1)\n    return a + b\nasync def main():\n    print(await asyncio.gather(add(1, 2), add(3, 4)))\n    t = asyncio.create_task(add(5, 6))\n    print(await t)\n    return 'done'\nprint(asyncio.run(main()))",
+                "[3, 7]\n11\ndone\n");
+        expect("async for with async generator",
+                "import asyncio\nasync def agen():\n    for i in range(3):\n        yield i\nclass CM:\n    async def __aenter__(self):\n        return 5\n    async def __aexit__(self, *a):\n        print('exit')\n        return False\nasync def main():\n    print([x async for x in agen()])\n    async with CM() as v:\n        print(v)\nasyncio.run(main())",
+                "[0, 1, 2]\n5\nexit\n");
+        expect("async wait_for timeout",
+                "import asyncio\nasync def main():\n    try:\n        await asyncio.wait_for(asyncio.sleep(10), timeout=1)\n    except TimeoutError:\n        print('timeout')\n    print(await asyncio.wait_for(asyncio.sleep(0, result='ok'), timeout=1))\nasyncio.run(main())",
+                "timeout\nok\n");
+        expect("custom iterator iter next self",
+                "class R:\n    def __init__(self, n):\n        self.n = n\n        self.i = 0\n    def __iter__(self):\n        return self\n    def __next__(self):\n        if self.i >= self.n:\n            raise StopIteration\n        self.i += 1\n        return self.i\nprint(list(R(3)))\nr = R(2)\nprint(next(r), next(r), next(r, 'end'))",
+                "[1, 2, 3]\n1 2 end\n");
+        expect("property setter deleter decorators",
+                "class C:\n    def __init__(self):\n        self._x = 1\n    @property\n    def x(self):\n        return self._x\n    @x.setter\n    def x(self, v):\n        self._x = v * 2\n    @x.deleter\n    def x(self):\n        self._x = None\nc = C()\nc.x = 5\nprint(c.x)\ndel c.x\nprint(c.x)",
+                "10\nNone\n");
+        expect("dataclass basic eq repr",
+                "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int\n    y: int = 2\nprint(P(1))\nprint(P(1) == P(1), P(1, 3).y)",
+                "P(x=1, y=2)\nTrue 3\n");
+        expect("dataclass field order frozen asdict replace",
+                "from dataclasses import dataclass, field, asdict, replace, fields\nfrom typing import List\n@dataclass(order=True)\nclass P:\n    x: int\n    items: List[int] = field(default_factory=list)\np = P(1)\nq = replace(p, x=5)\nprint(p < q, asdict(p), [f.name for f in fields(P)])\n@dataclass(frozen=True)\nclass F:\n    x: int\nprint(hash(F(1)) == hash(F(1)))\ntry:\n    F(1).x = 2\nexcept AttributeError:\n    print('frozen')",
+                "True {'x': 1, 'items': []} ['x', 'items']\nTrue\nfrozen\n");
+        expect("dataclass post init initvar kwonly",
+                "from dataclasses import dataclass, InitVar, KW_ONLY\n@dataclass\nclass C:\n    x: int\n    _: KW_ONLY\n    y: int = 3\n    scale: InitVar[int] = 2\n    def __post_init__(self, scale):\n        self.x = self.x * scale\nprint(C(4, y=5))",
+                "C(x=8, y=5)\n");
+        expect("dataclass inheritance",
+                "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int = 1\n@dataclass\nclass B(A):\n    y: int = 2\nprint(B(), B(5, 6))",
+                "B(x=1, y=2) B(x=5, y=6)\n");
+        expect("typing annotations union isinstance",
+                "from typing import List, Optional, get_args, get_origin\nx: List[int] = [1]\nprint(x, isinstance([1], List[int]), isinstance(None, Optional[int]), isinstance(1, int | str))\nprint(get_args(List[int]), get_origin(List[int]))\ndef f(a: int) -> str:\n    return str(a)\nprint(f(3))",
+                "[1] True True True\n(<class 'int'>,) <class 'list'>\n3\n");
+        expect("typing generic typeddict namedtuple",
+                "from typing import Generic, TypeVar, TypedDict, NamedTuple\nT = TypeVar('T')\nclass Box(Generic[T]):\n    def __init__(self, v):\n        self.v = v\nprint(Box(3).v)\nclass D(TypedDict):\n    x: int\nprint(D(x=1))\nclass Pt(NamedTuple):\n    x: int\n    y: int = 2\np = Pt(1)\nprint(p, p[1], p._asdict(), len(p), list(p))",
+                "3\n{'x': 1}\nPt(x=1, y=2) 2 {'x': 1, 'y': 2} 2 [1, 2]\n");
+        expect("enum intenum auto",
+                "from enum import Enum, IntEnum, auto\nclass Color(Enum):\n    RED = auto()\n    BLUE = auto()\nprint(list(Color), Color(1), Color['BLUE'].value, Color.RED.name)\nclass Pri(IntEnum):\n    LOW = 1\n    HIGH = 2\nprint(Pri.HIGH + 1, Pri.LOW < Pri.HIGH, Pri.LOW == 1)",
+                "[<Color.RED: 1>, <Color.BLUE: 2>] Color.RED 2 RED\n3 True True\n");
+        expect("abc abstractmethod",
+                "from abc import ABC, abstractmethod\nclass Shape(ABC):\n    @abstractmethod\n    def area(self):\n        pass\ntry:\n    Shape()\nexcept TypeError:\n    print('abstract')\nclass Sq(Shape):\n    def area(self):\n        return 9\nprint(Sq().area())",
+                "abstract\n9\n");
+        expect("contextmanager exitstack",
+                "from contextlib import contextmanager, ExitStack\n@contextmanager\ndef cm(v):\n    print('in')\n    yield v\n    print('out')\nwith cm(7) as x:\n    print(x)\nwith ExitStack() as stack:\n    stack.enter_context(cm(1))\n    stack.callback(print, 'cb')\n    print('body')",
+                "in\n7\nout\nin\nbody\ncb\nout\n");
+        expect("asynccontextmanager async exitstack",
+                "import asyncio\nfrom contextlib import asynccontextmanager, AsyncExitStack\n@asynccontextmanager\nasync def cm(v):\n    print('in')\n    yield v\n    print('out')\nasync def main():\n    async with cm(3) as x:\n        print(x)\n    async with AsyncExitStack() as stack:\n        await stack.enter_async_context(cm(4))\n        print('body')\nasyncio.run(main())",
+                "in\n3\nout\nin\nbody\nout\n");
+        expect("os virtual filesystem",
+                "import os, os.path\nprint(os.path.join('/a', 'b', 'c.txt'), os.path.splitext('x.tar.gz'))\nos.makedirs('/virtual/docs/sub', exist_ok=True)\nwith open('/virtual/docs/a.txt', 'w') as f:\n    f.write('hello')\nprint(sorted(os.listdir('/virtual/docs')), os.path.exists('/virtual/docs/a.txt'), os.path.getsize('/virtual/docs/a.txt'))\nos.chdir('/virtual/docs')\nprint(os.getcwd(), sorted(os.listdir()))\nprint(os.getenv('HOME'), os.getenv('NOPE', 'def'))",
+                "/a/b/c.txt ('x.tar', '.gz')\n['a.txt', 'sub'] True 5\n/virtual/docs ['a.txt', 'sub']\n/virtual def\n");
+        expect("sys safe version stdout exit",
+                "import sys\nprint(sys.version_info.major, sys.platform, sys.byteorder, sys.argv)\nsys.stdout.write('via stdout\\n')\ntry:\n    sys.exit(3)\nexcept SystemExit as e:\n    print('exit', e.code)",
+                "3 android little ['<minipython>']\nvia stdout\nexit 3\n");
+        expect("decimal sqrt context precision",
+                "from decimal import Decimal\nprint(Decimal(10).sqrt())",
+                "3.162277660168379331998893544\n");
+        expect("fstring debug equals",
+                "x = 5\nprint(f'{x=} {x + 1=}')",
+                "x=5 x + 1=6\n");
+        expectContains("await outside async error", "await 1", "await");
+        expectContains("yield outside generator error", "yield 1", "yield");
 
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");

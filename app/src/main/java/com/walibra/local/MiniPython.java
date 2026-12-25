@@ -38,33 +38,53 @@ import java.util.regex.PatternSyntaxException;
  * written in pure Java (no Android APIs, no real file/network/reflection).
  *
  * Supported: print/input (from a pre-supplied input list only), assignment,
- * unpacking and augmented assignment to names/indexes/attributes, arithmetic
- * and bitwise operators, comparisons (incl. chained, in, is), and/or/not,
- * ternary expressions, strings/f-strings, lists/tuples/dicts/sets with
- * indexing, slicing and common methods, comprehensions (list/dict/set and
- * generator expressions, materialised), if/elif/else, for/while (+else),
+ * unpacking and augmented assignment to names/indexes/attributes, walrus
+ * (:=) assignment expressions, arithmetic and bitwise operators, comparisons
+ * (incl. chained, in, is), and/or/not, ternary expressions, strings/f-strings
+ * (incl. f"{x=}" debug form), lists/tuples/dicts/sets with indexing, slicing
+ * and common methods, comprehensions (list/dict/set, generator expressions
+ * materialised, async comprehensions), if/elif/else, for/while (+else),
+ * match/case (literal, capture, wildcard, or, as, sequence with *rest,
+ * mapping with **rest, class patterns, guards, dotted value patterns),
  * break/continue/pass, def/lambda with defaults, *args, **kwargs, keyword
- * arguments and recursion, simple classes (single inheritance, __init__,
- * __str__/__repr__/__eq__/__len__/__add__, super()), try/except/else/finally,
- * raise/assert/del/global/nonlocal, with (context managers; open() is an
- * in-memory virtual file only), and safe simulated offline imports of a wide
- * slice of the standard library: math, random (deterministically seeded),
- * statistics, time (virtual clock; sleep() never really sleeps), json, re
- * (bounded, catastrophic patterns rejected), datetime, collections,
- * itertools, string, textwrap, fractions, decimal (partial), heapq, bisect,
- * operator, unicodedata (partial), calendar, copy, pprint, html, base64,
- * hashlib, functools, array, pathlib (pure paths only), urllib.parse
- * (parsing/quoting only, no network), contextlib and fnmatch. These are
- * bounded pure-Java simulations, not CPython and not PyPI: partial modules
- * report unsupported pieces as Arabic errors instead of mis-running them. Builtins include len, range, enumerate, zip, sorted,
- * reversed, min, max, sum, any, all, map, filter, iter, next, isinstance,
- * type, str/int/float/bool/list/dict/set/tuple, abs, round, repr, chr, ord,
- * divmod, pow, format, callable, getattr/hasattr/setattr and the common
- * exception types.
+ * arguments and recursion, lazy generators (yield, yield from, send, throw,
+ * close; bounded daemon threads with a strict handshake), async/await basics
+ * (async def, await, async for/with, async generators, asyncio run/sleep/
+ * gather/create_task/wait_for on a sequential virtual clock - no real
+ * concurrency), decorators (incl. with arguments), classes (single
+ * inheritance, __init__, dunder methods incl. custom __iter__/__next__ and
+ * __enter__/__exit__, property getter/setter/deleter, staticmethod,
+ * classmethod, super()), try/except/else/finally, raise/assert/del/global/
+ * nonlocal, with (context managers; open() is an in-memory virtual file
+ * only), and safe simulated offline imports of a wide slice of the standard
+ * library: math, random (deterministically seeded), statistics, time
+ * (virtual clock; sleep() never really sleeps), json, re (bounded,
+ * catastrophic patterns rejected), datetime, collections, itertools, string,
+ * textwrap, fractions, decimal (partial), heapq, bisect, operator,
+ * unicodedata (partial), calendar, copy, pprint, html, base64, hashlib,
+ * functools, array, pathlib (pure paths only), urllib.parse (parsing/quoting
+ * only, no network), contextlib (incl. contextmanager/asynccontextmanager
+ * and ExitStack/AsyncExitStack), fnmatch, dataclasses (dataclass, field,
+ * InitVar, KW_ONLY, frozen/order/eq, asdict/astuple/replace/fields), typing
+ * (aliases, subscripting, X | Y unions, Generic, TypedDict, NamedTuple,
+ * Literal, cast, get_args/get_origin - annotations are evaluated and stored
+ * but never enforced), asyncio, enum (Enum/IntEnum/StrEnum/auto/unique),
+ * abc (ABC/abstractmethod), and os/os.path/sys restricted to a /virtual
+ * in-memory sandbox (virtual cwd/files/environ; os.system and friends are
+ * present but raise PermissionError). These are bounded pure-Java
+ * simulations, not CPython and not PyPI: partial modules report unsupported
+ * pieces as Arabic errors instead of mis-running them. Builtins include len,
+ * range, enumerate, zip, sorted, reversed, min, max, sum, any, all, map,
+ * filter, iter, next, aiter, anext, isinstance, type, str/int/float/bool/
+ * list/dict/set/tuple, abs, round, repr, chr, ord, divmod, pow, format,
+ * callable, getattr/hasattr/setattr and the common exception types.
  *
  * Not supported (reported as an Arabic error, never silently mis-run):
- * imports other than the simulated modules above, real files/network,
- * triple-quoted strings, async/yield, multiple inheritance.
+ * imports other than the simulated modules above, real files/network/
+ * processes, triple-quoted strings, multiple inheritance, metaclasses,
+ * complex numbers. Async is sequential: tasks do not truly interleave, and
+ * blocking waits (empty Queue.get, unset Event.wait, held Lock.acquire)
+ * raise instead of suspending.
  *
  * Safety limits: code size, executed steps, wall-clock time, output size,
  * loop iterations, recursion depth, string length, collection size, trace
@@ -312,6 +332,7 @@ public final class MiniPython {
             error = errorLine(new MiniError(0, "خطأ داخلي غير متوقع في المفسر"));
             appendLine(interp.out, error);
         }
+        abandonGenerators(interp);
         return finishResult(interp, error, stopped);
     }
 
@@ -348,6 +369,7 @@ public final class MiniPython {
         final String pyType;
         final boolean fatal;
         Object pyValue; // user exception instance, when raised from one
+        Object stopValue; // StopIteration value (generator return value)
         MiniError(int line, String message) { this(line, "Exception", message, false); }
         MiniError(int line, String pyType, String message) { this(line, pyType, message, false); }
         MiniError(int line, String pyType, String message, boolean fatal) {
@@ -461,6 +483,21 @@ public final class MiniPython {
                 new LinkedHashMap<String, PyPattern>();
         int calendarFirstWeekday = 0;
         long deadlineNanos;
+        // generators / async / virtual os state (all simulated, bounded)
+        final List<PyGenerator> liveGenerators = new ArrayList<PyGenerator>();
+        final ThreadLocal<Deque<ExecContext>> contexts =
+                new ThreadLocal<Deque<ExecContext>>() {
+                    protected Deque<ExecContext> initialValue() {
+                        return new ArrayDeque<ExecContext>();
+                    }
+                };
+        boolean suppressOutput = false;
+        String virtualCwd = "/virtual";
+        final Set<String> virtualDirs = new LinkedHashSet<String>();
+        PyDict virtualEnviron = null;
+        final List<PyTask> pendingTasks = new ArrayList<PyTask>();
+        boolean inAsyncioRun = false;
+        PyTask currentTask = null;
 
         Interp(Options opts, StepGate gate) {
             this.gate = gate;
@@ -495,6 +532,7 @@ public final class MiniPython {
         void writeRaw(String s) { synchronized (out) { out.append(s); } }
 
         void write(String s, int line) {
+            if (suppressOutput) return;
             synchronized (out) {
                 if (out.length() + s.length() > MAX_OUTPUT_CHARS) {
                     int room = MAX_OUTPUT_CHARS - out.length();
@@ -556,6 +594,8 @@ public final class MiniPython {
         final Map<String, Object> vars = new LinkedHashMap<String, Object>();
         final Env parent;
         final boolean isClass;
+        boolean isComprehension = false;
+        final Map<String, Object> annotations = new LinkedHashMap<String, Object>();
         final Set<String> globalNames = new LinkedHashSet<String>();
         final Set<String> nonlocalNames = new LinkedHashSet<String>();
         Env(Env parent) { this(parent, false); }
@@ -594,6 +634,15 @@ public final class MiniPython {
                         "لا يوجد متغير «" + name + "» في النطاق الخارجي لإسناده بـ nonlocal");
             }
             vars.put(name, value);
+        }
+
+        /** Walrus assignment: inside a comprehension it binds the enclosing scope. */
+        void assignWalrus(String name, Object value, int line) {
+            Env target = this;
+            while (target.isComprehension && target.parent != null) {
+                target = target.parent;
+            }
+            target.assign(name, value, line);
         }
     }
 
@@ -731,6 +780,8 @@ public final class MiniPython {
         final List<Stmt> body;     // null for lambda
         final Expr lambdaBody;     // null for def
         final int line;
+        boolean isAsync = false;
+        boolean isGenerator = false; // body contains yield (not in nested def/class)
         FunctionDef(String name, List<String> params, List<Expr> defaults,
                     List<Boolean> kwOnly, String varArg, String kwArg,
                     List<Stmt> body, Expr lambdaBody, int line) {
@@ -744,6 +795,7 @@ public final class MiniPython {
         final FunctionDef def;
         final Env closure;
         PyClass ownerClass; // set when defined as a method
+        boolean isAbstract = false;
         PyFunction(FunctionDef def, Env closure) { this.def = def; this.closure = closure; }
     }
 
@@ -756,8 +808,12 @@ public final class MiniPython {
     private static final class PyProperty {
         final PyFunction getter;
         final PyFunction setter;
+        final PyFunction deleter;
         PyProperty(PyFunction getter, PyFunction setter) {
-            this.getter = getter; this.setter = setter;
+            this(getter, setter, null);
+        }
+        PyProperty(PyFunction getter, PyFunction setter, PyFunction deleter) {
+            this.getter = getter; this.setter = setter; this.deleter = deleter;
         }
     }
 
@@ -771,11 +827,51 @@ public final class MiniPython {
         PyClassMethod(PyFunction fn) { this.fn = fn; }
     }
 
+    /** One dataclass field discovered from class annotations. */
+    private static final class DataclassField {
+        final String name;
+        Object type;
+        boolean hasDefault = false;
+        Object defaultValue;
+        Object defaultFactory; // callable or null
+        boolean init = true;
+        boolean repr = true;
+        boolean compare = true;
+        boolean kwOnly = false;
+        boolean initVar = false;
+        DataclassField(String name) { this.name = name; }
+        DataclassField copy() {
+            DataclassField f = new DataclassField(name);
+            f.type = type; f.hasDefault = hasDefault; f.defaultValue = defaultValue;
+            f.defaultFactory = defaultFactory; f.init = init; f.repr = repr;
+            f.compare = compare; f.kwOnly = kwOnly; f.initVar = initVar;
+            return f;
+        }
+    }
+
     private static final class PyClass {
         final String name;
         String nativeId; // non-null for simulated stdlib types
         final Map<String, Object> attrs;
         final Object base; // PyClass, PyType, or null
+        Map<String, Object> annotations = new LinkedHashMap<String, Object>();
+        // dataclass metadata (null fields = not a dataclass)
+        List<DataclassField> dataclassFields = null;
+        boolean dataclassFrozen = false;
+        boolean dataclassEq = true;
+        boolean dataclassOrder = false;
+        boolean dataclassRepr = true;
+        boolean dataclassInit = true;
+        boolean dataclassUnsafeHash = false;
+        // enum / abc / typing metadata
+        boolean isEnumClass = false;
+        boolean isIntEnum = false;
+        boolean isStrEnum = false;
+        Map<String, PyInstance> enumMembers = null;
+        Set<String> abstractMethods = null;
+        boolean isTypedDict = false;
+        List<String> namedTupleFields = null;
+        Map<String, Object> namedTupleDefaults = null;
         PyClass(String name, Map<String, Object> attrs, Object base) {
             this.name = name; this.attrs = attrs; this.base = base;
         }
@@ -833,13 +929,23 @@ public final class MiniPython {
                 "RuntimeError", "RecursionError", "StopIteration", "EOFError",
                 "ImportError", "ModuleNotFoundError", "AssertionError", "MemoryError",
                 "OverflowError", "FileNotFoundError", "OSError", "NotImplementedError",
-                "bytes", "bytearray", "UnicodeEncodeError", "UnicodeDecodeError"};
+                "bytes", "bytearray", "UnicodeEncodeError", "UnicodeDecodeError",
+                "SystemExit", "KeyboardInterrupt", "GeneratorExit",
+                "StopAsyncIteration", "TimeoutError", "PermissionError",
+                "IsADirectoryError", "NotADirectoryError", "FileExistsError",
+                "BrokenPipeError", "ConnectionError", "InterruptedError",
+                "ChildProcessError", "ProcessLookupError", "BlockingIOError",
+                "SyntaxError", "IndentationError", "TabError", "UnboundLocalError",
+                "ReferenceError", "BufferError", "EOFError", "FloatingPointError",
+                "CancelledError"};
         for (String n : names) TYPES.put(n, new PyType(n));
     }
 
     private static boolean isExceptionTypeName(String name) {
         return name.endsWith("Error") || "Exception".equals(name)
                 || "BaseException".equals(name) || "StopIteration".equals(name)
+                || "StopAsyncIteration".equals(name)
+                || "GeneratorExit".equals(name) || "SystemExit".equals(name)
                 || "KeyboardInterrupt".equals(name);
     }
 
@@ -858,6 +964,473 @@ public final class MiniPython {
         SuperProxy(Object self, PyClass startFrom) {
             this.self = self; this.startFrom = startFrom;
         }
+    }
+
+    /** Execution context on the current thread: generator / async function. */
+    private static final class ExecContext {
+        final String kind; // "generator", "asyncgen", "async"
+        final PyGenerator generator; // null for plain async
+        ExecContext(String kind, PyGenerator generator) {
+            this.kind = kind; this.generator = generator;
+        }
+    }
+
+    private static final class AbandonSignal extends RuntimeException { }
+
+    /**
+     * Lazy generator (or async generator) driven on its own daemon thread
+     * with a strict handshake: only one side runs at a time, so the shared
+     * Interp state stays consistent. Bounded: at most 64 live threads,
+     * all step/time/output limits still apply, suspended generators are
+     * abandoned (output suppressed) when the run ends.
+     */
+    private static final class PyGenerator {
+        static final int NEW = 0, RUNNING = 1, SUSPENDED = 2, FINISHED = 3;
+        final Interp interp;
+        final PyFunction fn;
+        final Object self;
+        final Env local;
+        final int line;
+        final boolean asyncGen;
+        Thread thread = null;
+        int state = NEW;
+        Object yieldedValue;
+        Object returnValue;
+        RuntimeException error;
+        boolean errorDelivered = false;
+        Object sendValue;
+        MiniError throwError;
+        boolean closeRequested = false;
+        boolean abandonRequested = false;
+        // consumer context snapshot, restored while suspended
+        int consumerDepth;
+        List<Frame> consumerFrames;
+        List<MiniError> consumerExceptions;
+        // generator context snapshot, restored on resume
+        int savedDepth;
+        List<Frame> savedFrames;
+        List<MiniError> savedExceptions;
+        // one-item buffer for the PyIterator hasNext/next interface
+        boolean buffered = false;
+        Object bufferedValue;
+        boolean bufferExhausted = false;
+
+        PyGenerator(Interp interp, PyFunction fn, Object self, Env local,
+                    int line, boolean asyncGen) {
+            this.interp = interp; this.fn = fn; this.self = self;
+            this.local = local; this.line = line; this.asyncGen = asyncGen;
+        }
+
+        private void snapshotConsumer() {
+            consumerDepth = interp.callDepth;
+            consumerFrames = new ArrayList<Frame>(interp.frames);
+            consumerExceptions = new ArrayList<MiniError>(interp.currentExceptions);
+        }
+
+        private void restoreConsumer() {
+            interp.callDepth = consumerDepth;
+            interp.frames.clear();
+            interp.frames.addAll(consumerFrames);
+            interp.currentExceptions.clear();
+            interp.currentExceptions.addAll(consumerExceptions);
+        }
+
+        private void snapshotSelf() {
+            savedDepth = interp.callDepth;
+            savedFrames = new ArrayList<Frame>(interp.frames);
+            savedExceptions = new ArrayList<MiniError>(interp.currentExceptions);
+        }
+
+        private void restoreSelf() {
+            interp.callDepth = savedDepth;
+            interp.frames.clear();
+            interp.frames.addAll(savedFrames);
+            interp.currentExceptions.clear();
+            interp.currentExceptions.addAll(savedExceptions);
+        }
+
+        /** Runs on the generator thread. */
+        void threadMain() {
+            interp.contexts.get().push(
+                    new ExecContext(asyncGen ? "asyncgen" : "generator", this));
+            try {
+                returnValue = executeFunctionBody(interp, fn, self, local, line);
+            } catch (RuntimeException e) {
+                error = e;
+            } catch (StackOverflowError e) {
+                error = new MiniError(line, "RecursionError",
+                        "تجاوز حد عمق الاستدعاء (تكرار ذاتي عميق جدًا)");
+            } finally {
+                interp.contexts.get().poll();
+                synchronized (this) {
+                    state = FINISHED;
+                    restoreConsumer();
+                    notifyAll();
+                }
+            }
+        }
+
+        /**
+         * Consumer side: resume until next yield or finish.
+         * Returns true if a value was yielded (see yieldedValue);
+         * false if finished normally (see returnValue).
+         * Throws the generator's error, if any.
+         */
+        boolean advance(Object send, MiniError throwErr, boolean close, int callLine) {
+            synchronized (this) {
+                if (Thread.currentThread() == thread) {
+                    throw new MiniError(callLine, "RuntimeError",
+                            "المولد يعمل بالفعل (استدعاء متداخل على نفسه)");
+                }
+                if (state == FINISHED) {
+                    if (error != null && !errorDelivered
+                            && !(error instanceof AbandonSignal)) {
+                        errorDelivered = true;
+                        throw error;
+                    }
+                    return false;
+                }
+                if (state == NEW && close) {
+                    state = FINISHED;
+                    return false;
+                }
+                if (state == NEW && throwErr != null) {
+                    state = FINISHED;
+                    error = throwErr;
+                    errorDelivered = true;
+                    throw throwErr;
+                }
+                if (state == NEW && send != null) {
+                    throw new MiniError(callLine, "TypeError",
+                            "لا يمكن send بقيمة غير None إلى مولد لم يبدأ بعد");
+                }
+                snapshotConsumer();
+                sendValue = send;
+                throwError = throwErr;
+                closeRequested = close;
+                boolean first = state == NEW;
+                state = RUNNING;
+                if (first) {
+                    int live = 0;
+                    synchronized (interp.liveGenerators) {
+                        for (PyGenerator g : interp.liveGenerators) {
+                            if (g.thread != null && g.state != FINISHED) live++;
+                        }
+                    }
+                    if (live >= 64) {
+                        state = FINISHED;
+                        throw limitError(callLine,
+                                "تجاوز حد عدد المولدات الحية المتزامنة (64)");
+                    }
+                    thread = new Thread(new Runnable() {
+                        public void run() { threadMain(); }
+                    }, "minipython-generator");
+                    thread.setDaemon(true);
+                    thread.start();
+                } else {
+                    notifyAll();
+                }
+                while (state == RUNNING) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new StopSignal();
+                    }
+                }
+                if (state == SUSPENDED) return true;
+                // FINISHED
+                if (error != null) {
+                    if (error instanceof AbandonSignal) return false;
+                    if (close && "GeneratorExit".equals(
+                            error instanceof MiniError
+                                    ? ((MiniError) error).pyType : "")) {
+                        errorDelivered = true;
+                        return false;
+                    }
+                    errorDelivered = true;
+                    throw error;
+                }
+                return false;
+            }
+        }
+
+        /** Generator side: suspend at a yield, return the send() value. */
+        Object yieldValue(Object value, int yieldLine) {
+            synchronized (this) {
+                yieldedValue = value;
+                snapshotSelf();
+                restoreConsumer();
+                state = SUSPENDED;
+                notifyAll();
+                while (state == SUSPENDED) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AbandonSignal();
+                    }
+                }
+                restoreSelf();
+                if (abandonRequested) throw new AbandonSignal();
+                if (closeRequested) {
+                    closeRequested = false;
+                    throw new MiniError(yieldLine, "GeneratorExit", "");
+                }
+                if (throwError != null) {
+                    MiniError e = throwError;
+                    throwError = null;
+                    throw e;
+                }
+                Object sent = sendValue;
+                sendValue = null;
+                return sent;
+            }
+        }
+
+        Object send(Object value, int callLine) {
+            if (advance(value, null, false, callLine)) return yieldedValue;
+            MiniError stop = new MiniError(callLine,
+                    asyncGen ? "StopAsyncIteration" : "StopIteration", "");
+            stop.stopValue = returnValue;
+            throw stop;
+        }
+
+        Object throwInto(MiniError err, int callLine) {
+            if (advance(null, err, false, callLine)) return yieldedValue;
+            MiniError stop = new MiniError(callLine,
+                    asyncGen ? "StopAsyncIteration" : "StopIteration", "");
+            stop.stopValue = returnValue;
+            throw stop;
+        }
+
+        void close(int callLine) {
+            synchronized (this) {
+                if (state == FINISHED || state == NEW) {
+                    state = FINISHED;
+                    return;
+                }
+            }
+            boolean yielded = advance(null, null, true, callLine);
+            if (yielded) {
+                // It yielded again during close: force-abandon then report.
+                abandon();
+                throw new MiniError(callLine, "RuntimeError",
+                        "المولد تجاهل GeneratorExit وأعاد قيمة أثناء الإغلاق");
+            }
+        }
+
+        void abandon() {
+            Thread t;
+            synchronized (this) {
+                if (state == FINISHED) return;
+                if (state == NEW) { state = FINISHED; return; }
+                abandonRequested = true;
+                if (state == SUSPENDED) {
+                    snapshotConsumer();
+                    state = RUNNING;
+                    notifyAll();
+                }
+                t = thread;
+            }
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        boolean isFinished() {
+            synchronized (this) { return state == FINISHED; }
+        }
+    }
+
+    private static void abandonGenerators(Interp interp) {
+        List<PyGenerator> gens;
+        synchronized (interp.liveGenerators) {
+            gens = new ArrayList<PyGenerator>(interp.liveGenerators);
+        }
+        if (gens.isEmpty()) return;
+        interp.suppressOutput = true;
+        try {
+            for (int i = gens.size() - 1; i >= 0; i--) {
+                try {
+                    gens.get(i).abandon();
+                } catch (RuntimeException ignored) {
+                    // best-effort cleanup only
+                }
+            }
+        } finally {
+            interp.suppressOutput = false;
+        }
+    }
+
+    /** A not-yet-run (or finished) async function call. */
+    private static final class PyCoroutine {
+        final PyFunction fn;
+        final Object self;
+        final Env local;
+        final int line;
+        int state = 0; // 0 created, 1 running, 2 done, 3 closed
+        Object result;
+        RuntimeException error;
+        PyCoroutine(PyFunction fn, Object self, Env local, int line) {
+            this.fn = fn; this.self = self; this.local = local; this.line = line;
+        }
+    }
+
+    /** asyncio.Task simulation: runs sequentially on the virtual loop. */
+    private static final class PyTask {
+        final PyCoroutine coro;
+        String name;
+        boolean done = false;
+        boolean cancelled = false;
+        Object result;
+        RuntimeException error;
+        final List<Object> callbacks = new ArrayList<Object>();
+        PyTask(PyCoroutine coro, String name) {
+            this.coro = coro; this.name = name;
+        }
+    }
+
+    /** Awaitable produced by asyncio.sleep/gather/wait_for, agen.__anext__... */
+    private static final class PyAwaitable {
+        final String kind; // sleep, gather, wait_for, anext, asend, athrow, aclose, aenter, aexit
+        final Object value; // delay / list / generator / manager
+        final Object extra; // result / timeout / send value / exit args
+        final boolean flag; // return_exceptions
+        PyAwaitable(String kind, Object value, Object extra, boolean flag) {
+            this.kind = kind; this.value = value; this.extra = extra;
+            this.flag = flag;
+        }
+    }
+
+    /** typing alias: List[int], Optional[str], Union[...], Literal[...], ... */
+    private static final class PyTypingAlias {
+        final String origin; // List, Dict, Optional, Union, Any, ...
+        final List<Object> args;
+        PyTypingAlias(String origin, List<Object> args) {
+            this.origin = origin; this.args = args;
+        }
+        String display() {
+            if (args.isEmpty()) return origin;
+            StringBuilder sb = new StringBuilder(origin).append('[');
+            for (int i = 0; i < args.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(typeDisplay(args.get(i)));
+            }
+            return sb.append(']').toString();
+        }
+    }
+
+    private static String typeDisplay(Object v) {
+        if (v instanceof PyTypingAlias) return ((PyTypingAlias) v).display();
+        if (v instanceof PyType) return ((PyType) v).name;
+        if (v instanceof PyClass) return ((PyClass) v).name;
+        if (v instanceof String) return quoteString((String) v);
+        if (v == null) return "None";
+        if (v instanceof PyTuple) {
+            StringBuilder sb = new StringBuilder("(");
+            List<Object> items = ((PyTuple) v).items;
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(typeDisplay(items.get(i)));
+            }
+            if (items.size() == 1) sb.append(',');
+            return sb.append(')').toString();
+        }
+        if (v instanceof PyList) {
+            StringBuilder sb = new StringBuilder("[");
+            List<Object> items = ((PyList) v).items;
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(typeDisplay(items.get(i)));
+            }
+            return sb.append(']').toString();
+        }
+        return String.valueOf(v instanceof Boolean
+                ? ((Boolean) v ? "True" : "False") : v);
+    }
+
+    /** dataclasses.field(...) specification, before class creation finishes. */
+    private static final class PyFieldSpec {
+        boolean hasDefault = false;
+        Object defaultValue;
+        Object defaultFactory;
+        boolean init = true;
+        boolean repr = true;
+        boolean compare = true;
+        boolean kwOnly = false;
+    }
+
+    private static final class PyEnumAuto {
+        static final PyEnumAuto INSTANCE = new PyEnumAuto();
+        private PyEnumAuto() { }
+    }
+
+    /** contextlib.ExitStack / AsyncExitStack simulation. */
+    private static final class PyExitStack {
+        final boolean async;
+        final List<Object[]> entries = new ArrayList<Object[]>(); // {kind, value}
+        boolean closed = false;
+        PyExitStack(boolean async) { this.async = async; }
+    }
+
+    /** Generator-based context manager from @contextlib.contextmanager. */
+    private static final class PyGenContextManager {
+        final PyGenerator generator;
+        final boolean async;
+        PyGenContextManager(PyGenerator generator, boolean async) {
+            this.generator = generator; this.async = async;
+        }
+    }
+
+    /** sys.stdin/stdout/stderr simulation (never touches real streams). */
+    private static final class PyStdStream {
+        final String kind; // stdin, stdout, stderr
+        PyStdStream(String kind) { this.kind = kind; }
+    }
+
+    /** typing.NewType result: callable identity with a name. */
+    private static final class PyNewType {
+        final String name;
+        PyNewType(String name) { this.name = name; }
+    }
+
+    private static final class PySentinel {
+        final String name;
+        PySentinel(String name) { this.name = name; }
+    }
+
+    private static final PySentinel DATACLASS_MISSING =
+            new PySentinel("MISSING");
+    private static final PySentinel DATACLASS_KW_ONLY =
+            new PySentinel("KW_ONLY");
+
+    /** os.DirEntry simulation over the virtual file system. */
+    private static final class PyDirEntry {
+        final String name;
+        final String path;
+        final boolean directory;
+        PyDirEntry(String name, String path, boolean directory) {
+            this.name = name; this.path = path; this.directory = directory;
+        }
+    }
+
+    /** asyncio Queue/Event/Lock/Semaphore simulation (sequential loop). */
+    private static final class PyAsyncPrimitive {
+        final String kind; // Queue, Event, Lock, Semaphore
+        final List<Object> items = new ArrayList<Object>();
+        int maxsize = 0;
+        boolean flag = false; // event set / lock locked
+        int value = 1; // semaphore permits
+        PyAsyncPrimitive(String kind) { this.kind = kind; }
+    }
+
+    private static final class PyEventLoop {
+        boolean closed = false;
     }
 
     private static final class VirtualFile {
@@ -906,6 +1479,26 @@ public final class MiniPython {
         if (v instanceof PyList || v instanceof PyDict || v instanceof PySet) {
             throw new MiniError(line, "TypeError",
                     "النوع " + typeName(v) + " غير قابل للاستخدام مفتاحًا أو عنصر مجموعة");
+        }
+        if (v instanceof PyInstance) {
+            PyClass k = ((PyInstance) v).klass;
+            if (k.dataclassFields != null && k.dataclassEq && !k.dataclassFrozen
+                    && !k.dataclassUnsafeHash) {
+                throw new MiniError(line, "TypeError",
+                        "النوع " + k.name + " غير قابل للتجزئة (dataclass غير مجمّدة)");
+            }
+            if (k.dataclassFields != null
+                    && (k.dataclassFrozen || k.dataclassUnsafeHash)) {
+                List<Object> parts = new ArrayList<Object>();
+                parts.add(k.name);
+                for (DataclassField f : k.dataclassFields) {
+                    if (!f.initVar) {
+                        parts.add(normalizeKey(
+                                ((PyInstance) v).fields.get(f.name), line));
+                    }
+                }
+                return new TupleKey(parts);
+            }
         }
         return new IdentityKey(v);
     }
@@ -975,6 +1568,18 @@ public final class MiniPython {
         if (v instanceof PyException) return ((PyException) v).type;
         if (v instanceof VirtualFile) return "TextIOWrapper";
         if (v instanceof IteratorValue) return "iterator";
+        if (v instanceof PyGenerator) {
+            return ((PyGenerator) v).asyncGen ? "async_generator" : "generator";
+        }
+        if (v instanceof PyCoroutine) return "coroutine";
+        if (v instanceof PyTask) return "Task";
+        if (v instanceof PyTypingAlias) return "typing." + ((PyTypingAlias) v).origin;
+        if (v instanceof PyFieldSpec || v instanceof DataclassField) return "Field";
+        if (v instanceof PySentinel) return ((PySentinel) v).name;
+        if (v instanceof PyExitStack) {
+            return ((PyExitStack) v).async ? "AsyncExitStack" : "ExitStack";
+        }
+        if (v instanceof PyStdStream) return "TextIOWrapper";
         if (v instanceof PyProperty) return "property";
         if (v == ELLIPSIS) return "ellipsis";
         return "object";
@@ -1006,6 +1611,10 @@ public final class MiniPython {
         if (v instanceof PyRange) return ((PyRange) v).size() > 0;
         if (v instanceof PyInstance) {
             PyInstance inst = (PyInstance) v;
+            if (inst.klass.isEnumClass && (inst.klass.isIntEnum
+                    || inst.klass.isStrEnum)) {
+                return truthy(interp, inst.fields.get("value"), line);
+            }
             if (inst.klass.hasAttr("__bool__")) {
                 Object r = callMethod(interp, inst, "__bool__", noArgs(), noKwargs(), line);
                 return truthy(interp, r, line);
@@ -1050,8 +1659,36 @@ public final class MiniPython {
         if (v instanceof Double) return formatDouble((Double) v);
         if (v instanceof String) return (String) v;
         if (v instanceof PyException) return ((PyException) v).message;
+        if (v instanceof PyGenerator) {
+            return "<" + (((PyGenerator) v).asyncGen
+                    ? "async_generator" : "generator") + " object>";
+        }
+        if (v instanceof PyCoroutine) {
+            return "<coroutine object " + ((PyCoroutine) v).fn.def.name + ">";
+        }
+        if (v instanceof PyTask) return "<Task pending>";
+        if (v instanceof PyTypingAlias) return ((PyTypingAlias) v).display();
         if (v instanceof PyInstance) {
             PyInstance inst = (PyInstance) v;
+            if (inst.klass.isEnumClass) {
+                if (inst.klass.isStrEnum) {
+                    return String.valueOf(inst.fields.get("value"));
+                }
+                if (inst.klass.isIntEnum) {
+                    return String.valueOf(inst.fields.get("value"));
+                }
+                return inst.klass.name + "." + inst.fields.get("name");
+            }
+            if (inst.klass.dataclassFields != null && inst.klass.dataclassRepr
+                    && !inst.klass.hasAttr("__str__")
+                    && !inst.klass.hasAttr("__repr__")) {
+                return dataclassRepr(interp, inst, line);
+            }
+            if (inst.klass.namedTupleFields != null
+                    && !inst.klass.hasAttr("__str__")
+                    && !inst.klass.hasAttr("__repr__")) {
+                return namedTupleRepr(interp, inst, line);
+            }
             if (inst.klass.hasAttr("__str__")) {
                 if (++interp.formatDepth > 32) {
                     interp.formatDepth--;
@@ -1143,6 +1780,20 @@ public final class MiniPython {
             return;
         }
         if (v instanceof IteratorValue) { sb.append("<iterator>"); return; }
+        if (v instanceof PyGenerator) {
+            sb.append('<').append(((PyGenerator) v).asyncGen
+                    ? "async_generator" : "generator").append(" object>");
+            return;
+        }
+        if (v instanceof PyCoroutine) {
+            sb.append("<coroutine object ")
+                    .append(((PyCoroutine) v).fn.def.name).append('>');
+            return;
+        }
+        if (v instanceof PyTypingAlias) {
+            sb.append(((PyTypingAlias) v).display());
+            return;
+        }
         if (v instanceof PyProperty) { sb.append("<property>"); return; }
         if (v instanceof SuperProxy) { sb.append("<super>"); return; }
         if (v instanceof VirtualFile) {
@@ -1205,6 +1856,23 @@ public final class MiniPython {
         }
         if (v instanceof PyInstance) {
             PyInstance inst = (PyInstance) v;
+            if (inst.klass.isEnumClass && !inst.klass.hasAttr("__repr__")) {
+                sb.append('<').append(inst.klass.name).append('.')
+                        .append(inst.fields.get("name")).append(": ");
+                reprInto(interp, inst.fields.get("value"), line, depth + 1, seen, sb);
+                sb.append('>');
+                return;
+            }
+            if (inst.klass.dataclassFields != null && inst.klass.dataclassRepr
+                    && !inst.klass.hasAttr("__repr__")) {
+                sb.append(dataclassRepr(interp, inst, line));
+                return;
+            }
+            if (inst.klass.namedTupleFields != null
+                    && !inst.klass.hasAttr("__repr__")) {
+                sb.append(namedTupleRepr(interp, inst, line));
+                return;
+            }
             if (inst.klass.hasAttr("__repr__")) {
                 if (++interp.formatDepth > 32) {
                     interp.formatDepth--;
@@ -1348,6 +2016,48 @@ public final class MiniPython {
         Boolean nativeEq = nativeEquals(interp, a, b, line);
         if (nativeEq != null) return nativeEq;
         if (depth > 64) throw limitError(line, "تجاوز حد عمق المقارنة");
+        if (a instanceof PyTypingAlias || b instanceof PyTypingAlias) {
+            return a instanceof PyTypingAlias && b instanceof PyTypingAlias
+                    && ((PyTypingAlias) a).display()
+                            .equals(((PyTypingAlias) b).display());
+        }
+        if (a instanceof PyInstance && b instanceof PyInstance) {
+            PyInstance ia = (PyInstance) a, ib = (PyInstance) b;
+            if (ia.klass == ib.klass && ia.klass.dataclassFields != null
+                    && ia.klass.dataclassEq
+                    && !ia.klass.hasAttr("__eq__")) {
+                for (DataclassField f : ia.klass.dataclassFields) {
+                    if (f.initVar || !f.compare) continue;
+                    if (!valuesEqual(interp, ia.fields.get(f.name),
+                            ib.fields.get(f.name), line, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (ia.klass == ib.klass && ia.klass.namedTupleFields != null
+                    && !ia.klass.hasAttr("__eq__")) {
+                for (String f : ia.klass.namedTupleFields) {
+                    if (!valuesEqual(interp, ia.fields.get(f),
+                            ib.fields.get(f), line, depth + 1)) return false;
+                }
+                return true;
+            }
+        }
+        if (a instanceof PyInstance && ((PyInstance) a).klass.isEnumClass
+                && (((PyInstance) a).klass.isIntEnum
+                        || ((PyInstance) a).klass.isStrEnum)
+                && !(b instanceof PyInstance)) {
+            return valuesEqual(interp, ((PyInstance) a).fields.get("value"),
+                    b, line, depth + 1);
+        }
+        if (b instanceof PyInstance && ((PyInstance) b).klass.isEnumClass
+                && (((PyInstance) b).klass.isIntEnum
+                        || ((PyInstance) b).klass.isStrEnum)
+                && !(a instanceof PyInstance)) {
+            return valuesEqual(interp, a,
+                    ((PyInstance) b).fields.get("value"), line, depth + 1);
+        }
         if (a instanceof PyInstance && ((PyInstance) a).klass.hasAttr("__eq__")) {
             Object r = callMethod(interp, (PyInstance) a, "__eq__",
                     singleArg(b), noKwargs(), line);
@@ -1421,6 +2131,30 @@ public final class MiniPython {
         if (depth > 64) throw limitError(line, "تجاوز حد عمق المقارنة");
         Integer nativeCmp = nativeCompare(interp, a, b, line);
         if (nativeCmp != null) return nativeCmp;
+        if (a instanceof PyInstance && b instanceof PyInstance
+                && ((PyInstance) a).klass == ((PyInstance) b).klass
+                && ((PyInstance) a).klass.dataclassFields != null
+                && ((PyInstance) a).klass.dataclassOrder
+                && !((PyInstance) a).klass.hasAttr("__lt__")) {
+            PyInstance ia = (PyInstance) a, ib = (PyInstance) b;
+            for (DataclassField f : ia.klass.dataclassFields) {
+                if (f.initVar || !f.compare) continue;
+                Object va = ia.fields.get(f.name), vb = ib.fields.get(f.name);
+                if (!valuesEqual(interp, va, vb, line, depth + 1)) {
+                    return compareValues(interp, va, vb, line, depth + 1);
+                }
+            }
+            return 0;
+        }
+        if (a instanceof PyInstance && ((PyInstance) a).klass.isEnumClass
+                && (((PyInstance) a).klass.isIntEnum
+                        || ((PyInstance) a).klass.isStrEnum)) {
+            Object other = b instanceof PyInstance
+                    && ((PyInstance) b).klass.isEnumClass
+                    ? ((PyInstance) b).fields.get("value") : b;
+            return compareValues(interp,
+                    ((PyInstance) a).fields.get("value"), other, line, depth + 1);
+        }
         if (a instanceof PyInstance) {
             PyInstance inst = (PyInstance) a;
             String dunder = inst.klass.hasAttr("__lt__") ? "__lt__"
@@ -1498,6 +2232,24 @@ public final class MiniPython {
             }
             return false;
         }
+        if (container instanceof PyClass
+                && ((PyClass) container).isEnumClass
+                && ((PyClass) container).enumMembers != null) {
+            return item instanceof PyInstance
+                    && ((PyClass) container).enumMembers
+                            .containsValue(item);
+        }
+        if (container instanceof PyInstance
+                && ((PyInstance) container).klass.namedTupleFields != null
+                && !((PyInstance) container).klass.hasAttr("__contains__")) {
+            PyInstance inst = (PyInstance) container;
+            for (String f : inst.klass.namedTupleFields) {
+                if (valuesEqual(interp, inst.fields.get(f), item, line)) {
+                    return true;
+                }
+            }
+            return false;
+        }
         if (container instanceof PyInstance
                 && ((PyInstance) container).klass.hasAttr("__contains__")) {
             Object r = callMethod(interp, (PyInstance) container, "__contains__",
@@ -1509,6 +2261,33 @@ public final class MiniPython {
     }
 
     private static Object arithmetic(Interp interp, String op, Object a, Object b, int line) {
+        if ("|".equals(op) && isTypeLike(a) && isTypeLike(b)) {
+            List<Object> parts = new ArrayList<Object>();
+            if (a instanceof PyTypingAlias
+                    && "Union".equals(((PyTypingAlias) a).origin)) {
+                parts.addAll(((PyTypingAlias) a).args);
+            } else {
+                parts.add(a);
+            }
+            if (b instanceof PyTypingAlias
+                    && "Union".equals(((PyTypingAlias) b).origin)) {
+                parts.addAll(((PyTypingAlias) b).args);
+            } else {
+                parts.add(b);
+            }
+            return new PyTypingAlias("Union", parts);
+        }
+        if (a instanceof PyInstance && ((PyInstance) a).klass.isEnumClass
+                && (((PyInstance) a).klass.isIntEnum
+                        || ((PyInstance) a).klass.isStrEnum)
+                && !((PyInstance) a).klass.hasAttr("__add__")
+                && !((PyInstance) a).klass.hasAttr("__mul__")) {
+            Object other = b instanceof PyInstance
+                    && ((PyInstance) b).klass.isEnumClass
+                    ? ((PyInstance) b).fields.get("value") : b;
+            return arithmetic(interp, op,
+                    ((PyInstance) a).fields.get("value"), other, line);
+        }
         // user-defined operators
         String dunder = null;
         if ("+".equals(op)) dunder = "__add__";
@@ -1882,6 +2661,108 @@ public final class MiniPython {
         return sb.toString();
     }
 
+    private static boolean isTypeLike(Object v) {
+        return v instanceof PyType || v instanceof PyClass
+                || v instanceof PyTypingAlias || v == null;
+    }
+
+    private static String dataclassRepr(Interp interp, PyInstance inst, int line) {
+        StringBuilder sb = new StringBuilder(inst.klass.name).append('(');
+        boolean first = true;
+        for (DataclassField f : inst.klass.dataclassFields) {
+            if (f.initVar || !f.repr) continue;
+            if (!first) sb.append(", ");
+            first = false;
+            sb.append(f.name).append('=')
+                    .append(repr(interp, inst.fields.get(f.name), line));
+        }
+        return sb.append(')').toString();
+    }
+
+    private static String namedTupleRepr(Interp interp, PyInstance inst, int line) {
+        StringBuilder sb = new StringBuilder(inst.klass.name).append('(');
+        boolean first = true;
+        for (String f : inst.klass.namedTupleFields) {
+            if (!first) sb.append(", ");
+            first = false;
+            sb.append(f).append('=')
+                    .append(repr(interp, inst.fields.get(f), line));
+        }
+        return sb.append(')').toString();
+    }
+
+    /** PyIterator backed by a user object with __next__ (StopIteration ends it). */
+    private static PyIterator nextMethodIterator(final PyInstance inst) {
+        return new PyIterator() {
+            boolean done = false;
+            boolean buffered = false;
+            Object bufferedValue;
+            public boolean hasNext(Interp interp, int line) {
+                if (buffered) return true;
+                if (done) return false;
+                try {
+                    bufferedValue = callMethod(interp, inst, "__next__",
+                            noArgs(), noKwargs(), line);
+                    buffered = true;
+                    return true;
+                } catch (MiniError e) {
+                    if ("StopIteration".equals(e.pyType) && !e.fatal) {
+                        done = true;
+                        return false;
+                    }
+                    throw e;
+                }
+            }
+            public Object next(Interp interp, int line) {
+                if (!hasNext(interp, line)) {
+                    throw new MiniError(line, "StopIteration", "انتهى المكرِّر");
+                }
+                buffered = false;
+                Object v = bufferedValue;
+                bufferedValue = null;
+                return v;
+            }
+        };
+    }
+
+    private static PyIterator generatorIterator(final PyGenerator gen) {
+        return new PyIterator() {
+            public boolean hasNext(Interp interp, int line) {
+                if (gen.buffered) return true;
+                if (gen.bufferExhausted) return false;
+                boolean yielded;
+                try {
+                    yielded = gen.advance(null, null, false, line);
+                } catch (MiniError e) {
+                    if ("StopIteration".equals(e.pyType) && !e.fatal) {
+                        gen.bufferExhausted = true;
+                        return false;
+                    }
+                    throw e;
+                }
+                if (!yielded) {
+                    gen.bufferExhausted = true;
+                    return false;
+                }
+                gen.buffered = true;
+                gen.bufferedValue = gen.yieldedValue;
+                return true;
+            }
+            public Object next(Interp interp, int line) {
+                if (!hasNext(interp, line)) {
+                    MiniError stop = new MiniError(line, "StopIteration",
+                            "انتهى المكرِّر");
+                    stop.stopValue = gen.returnValue;
+                    throw stop;
+                }
+                gen.buffered = false;
+                Object v = gen.bufferedValue;
+                gen.bufferedValue = null;
+                return v;
+            }
+        };
+    }
+
     // -------------------------------------------------------------- iteration
 
     private interface PyIterator {
@@ -1896,6 +2777,45 @@ public final class MiniPython {
 
     private static PyIterator getIterator(Interp interp, Object v, int line) {
         if (v instanceof IteratorValue) return ((IteratorValue) v).iterator;
+        if (v instanceof PyGenerator) {
+            PyGenerator gen = (PyGenerator) v;
+            if (gen.asyncGen) {
+                throw new MiniError(line, "TypeError",
+                        "المولد غير المتزامن يُستخدم مع async for لا for");
+            }
+            return generatorIterator(gen);
+        }
+        if (v instanceof PyClass && ((PyClass) v).isEnumClass
+                && ((PyClass) v).enumMembers != null) {
+            final List<Object> members = new ArrayList<Object>();
+            for (PyInstance member : ((PyClass) v).enumMembers.values()) {
+                if (!members.contains(member)) members.add(member);
+            }
+            return new PyIterator() {
+                int idx = 0;
+                public boolean hasNext(Interp i, int l) {
+                    return idx < members.size();
+                }
+                public Object next(Interp i, int l) { return members.get(idx++); }
+            };
+        }
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.namedTupleFields != null
+                && !((PyInstance) v).klass.hasAttr("__iter__")) {
+            PyInstance inst = (PyInstance) v;
+            List<Object> items = new ArrayList<Object>();
+            for (String f : inst.klass.namedTupleFields) {
+                items.add(inst.fields.get(f));
+            }
+            final List<Object> snapshot = items;
+            return new PyIterator() {
+                int idx = 0;
+                public boolean hasNext(Interp i, int l) {
+                    return idx < snapshot.size();
+                }
+                public Object next(Interp i, int l) { return snapshot.get(idx++); }
+            };
+        }
         if (v instanceof PyRange) {
             final PyRange r = (PyRange) v;
             return new PyIterator() {
@@ -1934,9 +2854,13 @@ public final class MiniPython {
         else if (v instanceof PyInstance
                 && ((PyInstance) v).klass.hasAttr("__iter__")) {
             Object r = callMethod(interp, (PyInstance) v, "__iter__", noArgs(), noKwargs(), line);
+            if (r instanceof PyInstance
+                    && ((PyInstance) r).klass.hasAttr("__next__")) {
+                return nextMethodIterator((PyInstance) r);
+            }
             if (r == v) {
                 throw new MiniError(line, "TypeError",
-                        "__iter__ يجب أن تعيد كائنًا قابلًا للتكرار مختلفًا في هذا المفسر الجزئي");
+                        "__iter__ أعادت الكائن نفسه لكن لا توجد __next__");
             }
             return getIterator(interp, r, line);
         } else {
@@ -1986,6 +2910,11 @@ public final class MiniPython {
             }
             return (int) size;
         }
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.namedTupleFields != null
+                && !((PyInstance) v).klass.hasAttr("__len__")) {
+            return ((PyInstance) v).klass.namedTupleFields.size();
+        }
         if (v instanceof PyInstance && ((PyInstance) v).klass.hasAttr("__len__")) {
             Object r = callMethod(interp, (PyInstance) v, "__len__", noArgs(), noKwargs(), line);
             long n = strictLong(r, line, "نتيجة __len__");
@@ -2007,6 +2936,53 @@ public final class MiniPython {
     }
 
     private static Object getItem(Interp interp, Object obj, Object key, int line) {
+        if (obj instanceof PyTypingAlias) {
+            PyTypingAlias alias = (PyTypingAlias) obj;
+            List<Object> args = key instanceof PyTuple
+                    ? new ArrayList<Object>(((PyTuple) key).items)
+                    : singleArg(key);
+            if ("Optional".equals(alias.origin) && args.size() == 1) {
+                List<Object> parts = new ArrayList<Object>();
+                parts.add(args.get(0));
+                parts.add(null);
+                return new PyTypingAlias("Union", parts);
+            }
+            return new PyTypingAlias(alias.origin, args);
+        }
+        if (obj instanceof PyType) {
+            String tn = ((PyType) obj).name;
+            if (nameIn(tn, "list", "dict", "set", "tuple", "frozenset")) {
+                List<Object> args = key instanceof PyTuple
+                        ? new ArrayList<Object>(((PyTuple) key).items)
+                        : singleArg(key);
+                String origin = "list".equals(tn) ? "List"
+                        : "dict".equals(tn) ? "Dict"
+                        : "set".equals(tn) ? "Set"
+                        : "tuple".equals(tn) ? "Tuple" : "FrozenSet";
+                return new PyTypingAlias(origin, args);
+            }
+            throw new MiniError(line, "TypeError",
+                    "النوع " + tn + " لا يدعم الفهرسة هنا");
+        }
+        if (obj instanceof PyClass && ((PyClass) obj).isEnumClass
+                && ((PyClass) obj).enumMembers != null) {
+            String memberName = stringArg(key, line, "اسم عضو enum");
+            PyInstance member = ((PyClass) obj).enumMembers.get(memberName);
+            if (member == null) {
+                throw new MiniError(line, "KeyError",
+                        "لا عضو باسم «" + memberName + "» في "
+                                + ((PyClass) obj).name);
+            }
+            return member;
+        }
+        if (obj instanceof PyInstance
+                && ((PyInstance) obj).klass.namedTupleFields != null
+                && !((PyInstance) obj).klass.hasAttr("__getitem__")) {
+            PyInstance inst = (PyInstance) obj;
+            int i = normalizeIndex(strictLong(key, line, "الفهرس"),
+                    inst.klass.namedTupleFields.size(), line, "الفهرس");
+            return inst.fields.get(inst.klass.namedTupleFields.get(i));
+        }
         Object nativeItem = nativeGetItem(interp, obj, key, line);
         if (nativeItem != NOT_HANDLED) return nativeItem;
         if (obj instanceof PyDict) {
@@ -2213,6 +3189,8 @@ public final class MiniPython {
     }
 
     private static Object getAttr(Interp interp, Object obj, String name, int line) {
+        Object extraAttr = extraGetAttr(interp, obj, name, line);
+        if (extraAttr != NOT_HANDLED) return extraAttr;
         if (obj instanceof PyClass && ((PyClass) obj).nativeId != null) {
             Object classAttr = nativeClassAttr(((PyClass) obj).nativeId, name, line);
             if (classAttr != NOT_HANDLED) return classAttr;
@@ -2222,6 +3200,7 @@ public final class MiniPython {
         }
         if (obj instanceof PyModule) {
             PyModule m = (PyModule) obj;
+            if ("__name__".equals(name)) return m.name;
             if (m.members.containsKey(name)) return m.members.get(name);
             throw new MiniError(line, "AttributeError",
                     "الوحدة «" + m.name + "» ليس فيها «" + name + "»");
@@ -2264,6 +3243,40 @@ public final class MiniPython {
                 return unwrapClassAttr(found[0], c, (PyClass) found[1], interp, line, false);
             }
             if ("__name__".equals(name)) return c.name;
+            if ("__annotations__".equals(name)) {
+                PyDict dict = new PyDict();
+                for (Map.Entry<String, Object> e : c.annotations.entrySet()) {
+                    dict.put(e.getKey(), e.getValue(), line);
+                }
+                return dict;
+            }
+            if ("__members__".equals(name) && c.enumMembers != null) {
+                PyDict dict = new PyDict();
+                for (Map.Entry<String, PyInstance> e
+                        : c.enumMembers.entrySet()) {
+                    dict.put(e.getKey(), e.getValue(), line);
+                }
+                return dict;
+            }
+            if ("__dataclass_fields__".equals(name)
+                    && c.dataclassFields != null) {
+                PyDict dict = new PyDict();
+                for (DataclassField f : c.dataclassFields) {
+                    dict.put(f.name, f, line);
+                }
+                return dict;
+            }
+            if ("__match_args__".equals(name)) {
+                List<Object> names = new ArrayList<Object>();
+                if (c.dataclassFields != null) {
+                    for (DataclassField f : c.dataclassFields) {
+                        if (f.init && !f.kwOnly) names.add(f.name);
+                    }
+                } else if (c.namedTupleFields != null) {
+                    names.addAll(c.namedTupleFields);
+                }
+                return new PyTuple(names);
+            }
             throw new MiniError(line, "AttributeError",
                     "الفئة «" + c.name + "» ليس فيها «" + name + "»");
         }
@@ -2279,6 +3292,12 @@ public final class MiniPython {
         if (obj instanceof PyException) {
             PyException e = (PyException) obj;
             if ("args".equals(name)) return e.args;
+            if ("value".equals(name) && "StopIteration".equals(e.type)) {
+                return e.args.items.isEmpty() ? null : e.args.items.get(0);
+            }
+            if ("code".equals(name) && "SystemExit".equals(e.type)) {
+                return e.args.items.isEmpty() ? null : e.args.items.get(0);
+            }
             throw new MiniError(line, "AttributeError", "الاستثناء ليس فيه «" + name + "»");
         }
         if (obj instanceof PyRange) {
@@ -2324,6 +3343,15 @@ public final class MiniPython {
         if (nativeSetAttr(obj, name, value, line)) return;
         if (obj instanceof PyInstance) {
             PyInstance inst = (PyInstance) obj;
+            if (inst.klass.isEnumClass) {
+                throw new MiniError(line, "AttributeError",
+                        "أعضاء enum لا يمكن تعديلها");
+            }
+            if (inst.klass.dataclassFields != null
+                    && inst.klass.dataclassFrozen) {
+                throw new MiniError(line, "AttributeError",
+                        "لا يمكن الإسناد إلى حقل في dataclass مجمّدة (frozen)");
+            }
             Object[] found = inst.klass.lookupWithOwner(name);
             if (found != null && found[0] instanceof PyProperty) {
                 PyProperty prop = (PyProperty) found[0];
@@ -2383,6 +3411,18 @@ public final class MiniPython {
                 && ((PyInstance) callee).klass.hasAttr("__call__")) {
             return callMethod(interp, (PyInstance) callee, "__call__", args, kwargs, line);
         }
+        if (callee instanceof PyTypingAlias) {
+            return callTypingAlias(interp, (PyTypingAlias) callee,
+                    args, kwargs, line);
+        }
+        if (callee instanceof PyNewType) {
+            needArgs(((PyNewType) callee).name, args, 1, line);
+            noKwargs(((PyNewType) callee).name, kwargs, line);
+            return args.get(0);
+        }
+        if (callee instanceof PyProperty) {
+            throw new MiniError(line, "TypeError", "property غير قابلة للاستدعاء");
+        }
         throw new MiniError(line, "TypeError",
                 "النوع " + typeName(callee) + " غير قابل للاستدعاء");
     }
@@ -2399,10 +3439,32 @@ public final class MiniPython {
         if (self != null) positional.add(self);
         positional.addAll(args);
         Env local = new Env(fn.closure);
+        bindArguments(interp, fn, local, positional, kwargs, line);
+        if (def.isGenerator) {
+            PyGenerator gen = new PyGenerator(interp, fn, self, local, line,
+                    def.isAsync);
+            synchronized (interp.liveGenerators) {
+                interp.liveGenerators.add(gen);
+            }
+            return gen;
+        }
+        if (def.isAsync) {
+            return new PyCoroutine(fn, self, local, line);
+        }
+        return executeFunctionBody(interp, fn, self, local, line);
+    }
+
+    /** Executes an already-bound function body (also used for generators/coroutines). */
+    private static Object executeFunctionBody(Interp interp, PyFunction fn,
+                                              Object self, Env local, int line) {
+        FunctionDef def = fn.def;
+        if (interp.callDepth >= MAX_CALL_DEPTH) {
+            throw new MiniError(line, "RecursionError",
+                    "تجاوز حد عمق الاستدعاء (" + MAX_CALL_DEPTH + ")، ربما تكرار ذاتي لا نهائي");
+        }
         interp.callDepth++;
         boolean pushedFrame = false;
         try {
-            bindArguments(interp, fn, local, positional, kwargs, line);
             if (self != null) {
                 interp.frames.push(new Frame(self, fn.ownerClass));
                 pushedFrame = true;
@@ -2422,6 +3484,37 @@ public final class MiniPython {
             interp.callDepth--;
         }
         return null;
+    }
+
+    /** Runs a coroutine to completion (sequential virtual event loop). */
+    private static Object executeCoroutine(Interp interp, PyCoroutine coro,
+                                           int line) {
+        if (coro.state == 2) {
+            if (coro.error != null) throw coro.error;
+            return coro.result;
+        }
+        if (coro.state == 3) {
+            throw new MiniError(line, "RuntimeError",
+                    "لا يمكن انتظار coroutine مغلقة");
+        }
+        if (coro.state == 1) {
+            throw new MiniError(line, "RuntimeError",
+                    "coroutine تعمل بالفعل");
+        }
+        coro.state = 1;
+        interp.contexts.get().push(new ExecContext("async", null));
+        try {
+            coro.result = executeFunctionBody(interp, coro.fn, coro.self,
+                    coro.local, coro.line);
+            coro.state = 2;
+            return coro.result;
+        } catch (RuntimeException e) {
+            coro.error = e;
+            coro.state = 2;
+            throw e;
+        } finally {
+            interp.contexts.get().poll();
+        }
     }
 
     private static void bindArguments(Interp interp, PyFunction fn, Env local,
@@ -2475,6 +3568,50 @@ public final class MiniPython {
 
     private static Object instantiate(Interp interp, PyClass klass, List<Object> args,
                                       Map<String, Object> kwargs, int line) {
+        if (klass.isEnumClass && klass.enumMembers != null) {
+            needArgs(klass.name, args, 1, line);
+            noKwargs(klass.name, kwargs, line);
+            for (PyInstance member : klass.enumMembers.values()) {
+                if (valuesEqual(interp, member.fields.get("value"),
+                        args.get(0), line)) {
+                    return member;
+                }
+            }
+            throw new MiniError(line, "ValueError",
+                    args.get(0) + " ليست قيمة صالحة في " + klass.name);
+        }
+        if (klass.isTypedDict) {
+            PyDict dict = new PyDict();
+            if (!args.isEmpty()) {
+                if (args.size() == 1 && args.get(0) instanceof PyDict) {
+                    PyDict src = (PyDict) args.get(0);
+                    for (int i = 0; i < src.size(); i++) {
+                        dict.put(src.keys.get(i), src.values.get(i), line);
+                    }
+                } else {
+                    throw new MiniError(line, "TypeError",
+                            klass.name + " تأخذ قاموسًا أو وسائط مسماة");
+                }
+            }
+            for (Map.Entry<String, Object> e : kwargs.entrySet()) {
+                dict.put(e.getKey(), e.getValue(), line);
+            }
+            return dict;
+        }
+        if (klass.abstractMethods != null && !klass.abstractMethods.isEmpty()) {
+            throw new MiniError(line, "TypeError",
+                    "لا يمكن إنشاء فئة مجردة «" + klass.name
+                            + "»؛ طرق مجردة باقية: "
+                            + joinStrings(new ArrayList<String>(
+                                    klass.abstractMethods), ", "));
+        }
+        if (klass.namedTupleFields != null && !klass.hasAttr("__init__")) {
+            return instantiateNamedTuple(interp, klass, args, kwargs, line);
+        }
+        if (klass.dataclassFields != null && klass.dataclassInit
+                && !klass.hasAttr("__init__")) {
+            return instantiateDataclass(interp, klass, args, kwargs, line);
+        }
         PyInstance inst = new PyInstance(klass);
         if (klass.hasAttr("__init__")) {
             Object init = klass.lookup("__init__");
@@ -2519,7 +3656,8 @@ public final class MiniPython {
                 "reversed", "min", "max", "sum", "any", "all", "map", "filter", "iter",
                 "next", "abs", "round", "repr", "type", "isinstance", "callable", "getattr",
                 "hasattr", "setattr", "chr", "ord", "divmod", "pow", "format", "open",
-                "super", "hash", "id", "property", "staticmethod", "classmethod"};
+                "super", "hash", "id", "property", "staticmethod", "classmethod",
+                "aiter", "anext"};
         for (String b : builtins) if (b.equals(name)) return true;
         return false;
     }
@@ -2564,6 +3702,8 @@ public final class MiniPython {
         if (id.startsWith("method:")) {
             return callBuiltinMethod(interp, fn.receiver, id.substring(7), args, kwargs, line);
         }
+        Object extra = callExtraBuiltin(interp, fn, args, kwargs, line);
+        if (extra != NOT_HANDLED) return extra;
         int dot = id.lastIndexOf('.');
         if (dot > 0) {
             return callModuleFunction(interp, id.substring(0, dot), id.substring(dot + 1),
@@ -2652,14 +3792,59 @@ public final class MiniPython {
         if ("iter".equals(name)) {
             noKwargs(name, kwargs, line);
             needArgs(name, args, 1, line);
+            if (args.get(0) instanceof PyGenerator) return args.get(0);
+            if (args.get(0) instanceof PyInstance
+                    && ((PyInstance) args.get(0)).klass.hasAttr("__iter__")) {
+                Object r = callMethod(interp, (PyInstance) args.get(0),
+                        "__iter__", noArgs(), noKwargs(), line);
+                if (r instanceof PyGenerator || r instanceof IteratorValue) {
+                    return r;
+                }
+                if (r instanceof PyInstance
+                        && ((PyInstance) r).klass.hasAttr("__next__")) {
+                    return r;
+                }
+                return new IteratorValue(getIterator(interp, r, line));
+            }
             return new IteratorValue(getIterator(interp, args.get(0), line));
         }
         if ("next".equals(name)) {
             noKwargs(name, kwargs, line);
             needArgsRange(name, args, 1, 2, line);
+            if (args.get(0) instanceof PyGenerator) {
+                PyGenerator gen = (PyGenerator) args.get(0);
+                if (gen.buffered) {
+                    gen.buffered = false;
+                    Object v = gen.bufferedValue;
+                    gen.bufferedValue = null;
+                    return v;
+                }
+                try {
+                    return gen.send(null, line);
+                } catch (MiniError e) {
+                    if ("StopIteration".equals(e.pyType) && !e.fatal
+                            && args.size() == 2) {
+                        return args.get(1);
+                    }
+                    throw e;
+                }
+            }
+            if (args.get(0) instanceof PyInstance
+                    && ((PyInstance) args.get(0)).klass.hasAttr("__next__")) {
+                try {
+                    return callMethod(interp, (PyInstance) args.get(0),
+                            "__next__", noArgs(), noKwargs(), line);
+                } catch (MiniError e) {
+                    if ("StopIteration".equals(e.pyType) && !e.fatal
+                            && args.size() == 2) {
+                        return args.get(1);
+                    }
+                    throw e;
+                }
+            }
             if (!(args.get(0) instanceof IteratorValue)) {
                 throw new MiniError(line, "TypeError",
-                        "next() تحتاج مكرِّرًا من iter() أو enumerate() أو zip()");
+                        "next() تحتاج مكرِّرًا له __next__");
             }
             PyIterator it = ((IteratorValue) args.get(0)).iterator;
             if (it.hasNext(interp, line)) return it.next(interp, line);
@@ -2924,6 +4109,7 @@ public final class MiniPython {
             Object v = args.get(0);
             return v instanceof PyFunction || v instanceof BuiltinFn
                     || v instanceof BoundMethod || v instanceof PyClass || v instanceof PyType
+                    || v instanceof PyTypingAlias || v instanceof PyNewType
                     || (v instanceof PyInstance && ((PyInstance) v).klass.hasAttr("__call__"));
         }
         if ("getattr".equals(name) || "hasattr".equals(name) || "setattr".equals(name)) {
@@ -3006,15 +4192,33 @@ public final class MiniPython {
         if ("open".equals(name)) {
             return openVirtualFile(interp, args, kwargs, line);
         }
-        if ("property".equals(name)) {
+        if ("aiter".equals(name)) {
+            noKwargs(name, kwargs, line);
+            needArgs(name, args, 1, line);
+            return asyncIteratorOf(interp, args.get(0), line);
+        }
+        if ("anext".equals(name)) {
             noKwargs(name, kwargs, line);
             needArgsRange(name, args, 1, 2, line);
-            if (!(args.get(0) instanceof PyFunction)
-                    || (args.size() == 2 && !(args.get(1) instanceof PyFunction))) {
-                throw new MiniError(line, "TypeError", "property تحتاج دالة قارئة وكاتبة اختيارية");
+            Object ait = asyncIteratorOf(interp, args.get(0), line);
+            return new PyAwaitable("anext-default", ait,
+                    args.size() == 2 ? args.get(1) : null,
+                    args.size() == 2);
+        }
+        if ("property".equals(name)) {
+            noKwargs(name, kwargs, line, "fget", "fset", "fdel", "doc");
+            needArgsRange(name, args, 0, 4, line);
+            Object[] fns = new Object[3];
+            String[] keys = {"fget", "fset", "fdel"};
+            for (int i = 0; i < 3; i++) {
+                fns[i] = args.size() > i ? args.get(i) : kwargs.get(keys[i]);
+                if (fns[i] != null && !(fns[i] instanceof PyFunction)) {
+                    throw new MiniError(line, "TypeError",
+                            "property تحتاج دوال قارئة/كاتبة/حاذفة");
+                }
             }
-            return new PyProperty((PyFunction) args.get(0),
-                    args.size() == 2 ? (PyFunction) args.get(1) : null);
+            return new PyProperty((PyFunction) fns[0], (PyFunction) fns[1],
+                    (PyFunction) fns[2]);
         }
         if ("staticmethod".equals(name) || "classmethod".equals(name)) {
             noKwargs(name, kwargs, line);
@@ -3038,6 +4242,9 @@ public final class MiniPython {
     }
 
     private static boolean isInstance(Interp interp, Object v, Object typeArg, int line) {
+        if (typeArg instanceof PyTypingAlias) {
+            return typingIsInstance(interp, v, (PyTypingAlias) typeArg, line);
+        }
         if (typeArg instanceof PyTuple) {
             for (Object t : ((PyTuple) typeArg).items) {
                 if (isInstance(interp, v, t, line)) return true;
@@ -3921,6 +5128,12 @@ public final class MiniPython {
         if (module != null) return module;
         module = buildModule(interp, name, line);
         interp.modules.put(name, module);
+        PyModule sysModule = interp.modules.get("sys");
+        if (sysModule != null
+                && sysModule.members.get("modules") instanceof PyDict) {
+            ((PyDict) sysModule.members.get("modules"))
+                    .put(name, module, line);
+        }
         return module;
     }
 
@@ -4421,6 +5634,18 @@ public final class MiniPython {
         Var(String name, int line) { super(line); this.name = name; }
         Object eval(Interp interp, Env env) {
             if (env.has(name)) return env.get(name, line);
+            if ("__annotations__".equals(name)) {
+                Env scope = env.isClass ? env : env.root();
+                PyDict dict = new PyDict();
+                for (Map.Entry<String, Object> e
+                        : scope.annotations.entrySet()) {
+                    dict.put(e.getKey(), e.getValue(), line);
+                }
+                return dict;
+            }
+            if ("__name__".equals(name) && env.parent == null) {
+                return "__main__";
+            }
             if (isBuiltinName(name) || TYPES.containsKey(name)) return builtinValue(name);
             throw new MiniError(line, "NameError", "المتغير «" + name + "» غير معرّف");
         }
@@ -4768,6 +5993,7 @@ public final class MiniPython {
         final Target target;
         final Expr iterable;
         final List<Expr> conditions;
+        boolean async = false;
         CompClause(Target target, Expr iterable, List<Expr> conditions) {
             this.target = target; this.iterable = iterable; this.conditions = conditions;
         }
@@ -4785,6 +6011,7 @@ public final class MiniPython {
         }
         Object eval(Interp interp, Env env) {
             Env local = new Env(env);
+            local.isComprehension = true;
             List<Object> listOut = new ArrayList<Object>();
             PySet setOut = new PySet();
             PyDict dictOut = new PyDict();
@@ -4809,6 +6036,42 @@ public final class MiniPython {
                 return;
             }
             CompClause clause = clauses.get(clauseIdx);
+            if (clause.async) {
+                Object ait = asyncIteratorOf(interp,
+                        clause.iterable.eval(interp, local), line);
+                int iterations = 0;
+                while (true) {
+                    interp.step(line);
+                    if (++iterations > MAX_LOOP_ITERATIONS) {
+                        throw limitError(line, "تجاوز حد تكرار الحلقة المسموح ("
+                                + MAX_LOOP_ITERATIONS + " مرة)");
+                    }
+                    Object item;
+                    try {
+                        item = awaitValue(interp,
+                                new PyAwaitable("anext", ait, null, false),
+                                line);
+                    } catch (MiniError e) {
+                        if ("StopAsyncIteration".equals(e.pyType)
+                                && !e.fatal) break;
+                        throw e;
+                    }
+                    clause.target.assign(interp, local, item, line);
+                    boolean ok = true;
+                    for (Expr condition : clause.conditions) {
+                        if (!truthy(interp, condition.eval(interp, local),
+                                line)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        evalClause(interp, local, clauseIdx + 1,
+                                listOut, setOut, dictOut);
+                    }
+                }
+                return;
+            }
             PyIterator it = getIterator(interp, clause.iterable.eval(interp, local), line);
             int iterations = 0;
             while (it.hasNext(interp, line)) {
@@ -4836,6 +6099,458 @@ public final class MiniPython {
         Object eval(Interp interp, Env env) {
             return new PyFunction(def, env);
         }
+    }
+
+    /** Walrus assignment expression: (name := value). */
+    private static final class NamedExpr extends Expr {
+        final String name;
+        final Expr value;
+        NamedExpr(String name, Expr value, int line) {
+            super(line); this.name = name; this.value = value;
+        }
+        Object eval(Interp interp, Env env) {
+            interp.step(line);
+            Object v = value.eval(interp, env);
+            env.assignWalrus(name, v, line);
+            return v;
+        }
+    }
+
+    /** yield [value] / yield from iterable, inside a generator function. */
+    private static final class YieldExpr extends Expr {
+        final Expr value; // may be null
+        final boolean from;
+        YieldExpr(Expr value, boolean from, int line) {
+            super(line); this.value = value; this.from = from;
+        }
+        Object eval(Interp interp, Env env) {
+            interp.step(line);
+            Deque<ExecContext> stack = interp.contexts.get();
+            ExecContext ctx = stack.peek();
+            if (ctx == null || ctx.generator == null) {
+                throw new MiniError(line, "SyntaxError",
+                        "yield تعمل فقط داخل دالة مولدة (def فيها yield)");
+            }
+            PyGenerator gen = ctx.generator;
+            if (!from) {
+                Object v = value == null ? null : value.eval(interp, env);
+                return gen.yieldValue(v, line);
+            }
+            Object iterable = value.eval(interp, env);
+            if (gen.asyncGen) {
+                throw new MiniError(line, "SyntaxError",
+                        "yield from غير مسموحة في مولد غير متزامن");
+            }
+            if (iterable instanceof PyGenerator) {
+                PyGenerator sub = (PyGenerator) iterable;
+                if (sub.asyncGen) {
+                    throw new MiniError(line, "TypeError",
+                            "yield from لمولد غير متزامن غير مسموحة");
+                }
+                Object send = null;
+                while (true) {
+                    boolean yielded;
+                    try {
+                        yielded = sub.advance(send, null, false, line);
+                    } catch (MiniError e) {
+                        if ("StopIteration".equals(e.pyType) && !e.fatal) {
+                            return e.stopValue != null ? e.stopValue
+                                    : sub.returnValue;
+                        }
+                        throw e;
+                    }
+                    if (!yielded) return sub.returnValue;
+                    try {
+                        send = gen.yieldValue(sub.yieldedValue, line);
+                    } catch (MiniError e) {
+                        // throw/close into the outer generator delegates inward
+                        if ("GeneratorExit".equals(e.pyType)) {
+                            sub.close(line);
+                            throw e;
+                        }
+                        boolean again = sub.advance(null, e, false, line);
+                        if (!again) return sub.returnValue;
+                        send = gen.yieldValue(sub.yieldedValue, line);
+                    }
+                }
+            }
+            PyIterator it = getIterator(interp, iterable, line);
+            int iterations = 0;
+            while (it.hasNext(interp, line)) {
+                interp.step(line);
+                if (++iterations > MAX_LOOP_ITERATIONS) {
+                    throw limitError(line, "تجاوز حد تكرار الحلقة المسموح ("
+                            + MAX_LOOP_ITERATIONS + " مرة)");
+                }
+                gen.yieldValue(it.next(interp, line), line);
+            }
+            return null;
+        }
+    }
+
+    /** await expr, inside async def / async generator. */
+    private static final class AwaitExpr extends Expr {
+        final Expr inner;
+        AwaitExpr(Expr inner, int line) { super(line); this.inner = inner; }
+        Object eval(Interp interp, Env env) {
+            interp.step(line);
+            Deque<ExecContext> stack = interp.contexts.get();
+            ExecContext ctx = stack.peek();
+            if (ctx == null || !("async".equals(ctx.kind)
+                    || "asyncgen".equals(ctx.kind))) {
+                throw new MiniError(line, "SyntaxError",
+                        "await تعمل فقط داخل async def");
+            }
+            return awaitValue(interp, inner.eval(interp, env), line);
+        }
+    }
+
+    /** Awaits a coroutine/task/awaitable/__await__ object synchronously. */
+    private static Object awaitValue(Interp interp, Object v, int line) {
+        interp.step(line);
+        if (v instanceof PyCoroutine) {
+            return executeCoroutine(interp, (PyCoroutine) v, line);
+        }
+        if (v instanceof PyTask) {
+            return runTask(interp, (PyTask) v, line);
+        }
+        if (v instanceof PyAwaitable) {
+            return awaitAwaitable(interp, (PyAwaitable) v, line);
+        }
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.hasAttr("__await__")) {
+            Object it = callMethod(interp, (PyInstance) v, "__await__",
+                    noArgs(), noKwargs(), line);
+            if (it instanceof PyGenerator) {
+                PyGenerator gen = (PyGenerator) it;
+                while (gen.advance(null, null, false, line)) {
+                    interp.step(line);
+                }
+                return gen.returnValue;
+            }
+            if (it instanceof PyCoroutine) {
+                return executeCoroutine(interp, (PyCoroutine) it, line);
+            }
+            PyIterator iter = getIterator(interp, it, line);
+            int guard = 0;
+            while (iter.hasNext(interp, line)) {
+                interp.step(line);
+                if (++guard > MAX_LOOP_ITERATIONS) {
+                    throw limitError(line, "تجاوز حد تكرار الحلقة المسموح");
+                }
+                iter.next(interp, line);
+            }
+            return null;
+        }
+        throw new MiniError(line, "TypeError",
+                "النوع " + typeName(v) + " غير قابل للانتظار بـ await");
+    }
+
+    private static Object awaitAwaitable(Interp interp, PyAwaitable aw,
+                                         int line) {
+        String kind = aw.kind;
+        if ("sleep".equals(kind)) {
+            double seconds = numericArg(aw.value, line, "مدة sleep");
+            if (seconds < 0) seconds = 0;
+            if (interp.virtualTime + seconds > MAX_VIRTUAL_SLEEP_SECONDS) {
+                throw limitError(line, "تجاوز حد النوم الافتراضي المسموح ("
+                        + (long) MAX_VIRTUAL_SLEEP_SECONDS + " ثانية)");
+            }
+            interp.virtualTime += seconds;
+            interp.step(line, 1 + (int) Math.min(1000, seconds));
+            return aw.extra;
+        }
+        if ("gather".equals(kind)) {
+            @SuppressWarnings("unchecked")
+            List<Object> items = (List<Object>) aw.value;
+            PyList out = new PyList();
+            for (Object item : items) {
+                try {
+                    out.items.add(awaitValue(interp, item, line));
+                } catch (MiniError e) {
+                    if (aw.flag && !e.fatal) {
+                        out.items.add(exceptionObject(e));
+                    } else {
+                        throw e;
+                    }
+                }
+            }
+            return out;
+        }
+        if ("wait_for".equals(kind)) {
+            double timeout = aw.extra == null ? Double.POSITIVE_INFINITY
+                    : numericArg(aw.extra, line, "timeout");
+            if (aw.value instanceof PyAwaitable
+                    && "sleep".equals(((PyAwaitable) aw.value).kind)) {
+                double delay = numericArg(((PyAwaitable) aw.value).value,
+                        line, "مدة sleep");
+                if (delay > timeout) {
+                    interp.virtualTime += Math.max(0, timeout);
+                    throw new MiniError(line, "TimeoutError",
+                            "انتهت مهلة wait_for");
+                }
+            }
+            double start = interp.virtualTime;
+            Object result = awaitValue(interp, aw.value, line);
+            if (interp.virtualTime - start > timeout) {
+                throw new MiniError(line, "TimeoutError",
+                        "انتهت مهلة wait_for");
+            }
+            return result;
+        }
+        if ("anext".equals(kind) || "anext-default".equals(kind)
+                || "asend".equals(kind) || "athrow".equals(kind)) {
+            Object ait = aw.value;
+            if (ait instanceof PyGenerator) {
+                PyGenerator gen = (PyGenerator) ait;
+                try {
+                    if ("athrow".equals(kind)) {
+                        return gen.throwInto((MiniError) aw.extra, line);
+                    }
+                    return gen.send("asend".equals(kind) ? aw.extra : null,
+                            line);
+                } catch (MiniError e) {
+                    if ("StopAsyncIteration".equals(e.pyType)
+                            || "StopIteration".equals(e.pyType)) {
+                        if ("anext-default".equals(kind) && aw.flag) {
+                            return aw.extra;
+                        }
+                        throw new MiniError(line, "StopAsyncIteration", "");
+                    }
+                    throw e;
+                }
+            }
+            if (ait instanceof PyInstance
+                    && ((PyInstance) ait).klass.hasAttr("__anext__")) {
+                Object r = callMethod(interp, (PyInstance) ait, "__anext__",
+                        noArgs(), noKwargs(), line);
+                try {
+                    return awaitValue(interp, r, line);
+                } catch (MiniError e) {
+                    if ("StopAsyncIteration".equals(e.pyType)
+                            && "anext-default".equals(kind) && aw.flag) {
+                        return aw.extra;
+                    }
+                    throw e;
+                }
+            }
+            throw new MiniError(line, "TypeError",
+                    "الكائن ليس مكررًا غير متزامن");
+        }
+        if ("aclose".equals(kind)) {
+            Object ait = aw.value;
+            if (ait instanceof PyGenerator) {
+                ((PyGenerator) ait).close(line);
+                return null;
+            }
+            if (ait instanceof PyInstance
+                    && ((PyInstance) ait).klass.hasAttr("aclose")) {
+                Object r = callMethod(interp, (PyInstance) ait, "aclose",
+                        noArgs(), noKwargs(), line);
+                return awaitValue(interp, r, line);
+            }
+            return null;
+        }
+        if ("aenter".equals(kind)) {
+            return asyncEnter(interp, aw.value, line);
+        }
+        if ("aexit".equals(kind)) {
+            Object[] parts = (Object[]) aw.extra;
+            return asyncExit(interp, aw.value, parts[0], parts[1], line);
+        }
+        if ("queue-put".equals(kind)) {
+            PyAsyncPrimitive prim = (PyAsyncPrimitive) aw.value;
+            if (prim.maxsize > 0 && prim.items.size() >= prim.maxsize) {
+                throw new MiniError(line, "RuntimeError",
+                        "asyncio.Queue ممتلئة ولا يمكن الانتظار في المحاكاة التسلسلية");
+            }
+            prim.items.add(aw.extra);
+            return null;
+        }
+        if ("queue-get".equals(kind)) {
+            PyAsyncPrimitive prim = (PyAsyncPrimitive) aw.value;
+            if (prim.items.isEmpty()) {
+                throw new MiniError(line, "RuntimeError",
+                        "asyncio.Queue فارغة ولا يمكن الانتظار في المحاكاة التسلسلية");
+            }
+            return prim.items.remove(0);
+        }
+        if ("event-wait".equals(kind)) {
+            PyAsyncPrimitive prim = (PyAsyncPrimitive) aw.value;
+            if (!prim.flag) {
+                throw new MiniError(line, "RuntimeError",
+                        "asyncio.Event غير مضبوط ولا يمكن الانتظار في المحاكاة التسلسلية");
+            }
+            return true;
+        }
+        if ("acquire".equals(kind)) {
+            PyAsyncPrimitive prim = (PyAsyncPrimitive) aw.value;
+            if ("Lock".equals(prim.kind)) {
+                if (prim.flag) {
+                    throw new MiniError(line, "RuntimeError",
+                            "asyncio.Lock مقفل ولا يمكن الانتظار في المحاكاة التسلسلية");
+                }
+                prim.flag = true;
+            } else {
+                if (prim.value <= 0) {
+                    throw new MiniError(line, "RuntimeError",
+                            "asyncio.Semaphore مستنفد ولا يمكن الانتظار في المحاكاة التسلسلية");
+                }
+                prim.value--;
+            }
+            return true;
+        }
+        if ("enter-async-context".equals(kind)) {
+            PyExitStack stack = (PyExitStack) aw.value;
+            Object entered = asyncEnter(interp, aw.extra, line);
+            stack.entries.add(new Object[]{"async", aw.extra});
+            return entered;
+        }
+        if ("aenter-stack".equals(kind)) {
+            return aw.value;
+        }
+        if ("aclose-stack".equals(kind)) {
+            Object[] parts = (Object[]) aw.extra;
+            return closeExitStack(interp, (PyExitStack) aw.value,
+                    parts[0], parts[1], line);
+        }
+        throw new MiniError(line, "TypeError", "awaitable غير معروف: " + kind);
+    }
+
+    private static Object exceptionObject(MiniError e) {
+        if (e.pyValue != null) return e.pyValue;
+        List<Object> args = new ArrayList<Object>();
+        if (e.stopValue != null) {
+            args.add(e.stopValue);
+        } else if (e.getMessage() != null && !e.getMessage().isEmpty()) {
+            args.add(e.getMessage());
+        }
+        return new PyException(e.pyType, e.getMessage(), new PyTuple(args));
+    }
+
+    /** Returns an async iterator object for async for / aiter(). */
+    private static Object asyncIteratorOf(Interp interp, Object v, int line) {
+        if (v instanceof PyGenerator && ((PyGenerator) v).asyncGen) return v;
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.hasAttr("__aiter__")) {
+            Object r = callMethod(interp, (PyInstance) v, "__aiter__",
+                    noArgs(), noKwargs(), line);
+            if (r instanceof PyCoroutine) {
+                r = executeCoroutine(interp, (PyCoroutine) r, line);
+            }
+            return r;
+        }
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.hasAttr("__anext__")) {
+            return v;
+        }
+        throw new MiniError(line, "TypeError",
+                "النوع " + typeName(v) + " غير قابل للتكرار غير المتزامن");
+    }
+
+    private static Object asyncEnter(Interp interp, Object manager, int line) {
+        if (manager instanceof PyGenContextManager) {
+            PyGenContextManager cm = (PyGenContextManager) manager;
+            try {
+                return cm.generator.send(null, line);
+            } catch (MiniError e) {
+                if ("StopIteration".equals(e.pyType)
+                        || "StopAsyncIteration".equals(e.pyType)) {
+                    throw new MiniError(line, "RuntimeError",
+                            "مدير السياق لم يُنتج قيمة بـ yield");
+                }
+                throw e;
+            }
+        }
+        Object enterFn;
+        try {
+            enterFn = getAttr(interp, manager, "__aenter__", line);
+        } catch (MiniError e) {
+            throw new MiniError(line, "AttributeError",
+                    "كائن async with يحتاج __aenter__ و __aexit__");
+        }
+        Object r = callValue(interp, enterFn, noArgs(), noKwargs(), line);
+        return awaitValue(interp, r, line);
+    }
+
+    /** Returns true if the exception (if any) was suppressed. */
+    private static boolean asyncExit(Interp interp, Object manager,
+                                     Object excType, Object excValue,
+                                     int line) {
+        if (manager instanceof PyGenContextManager) {
+            PyGenContextManager cm = (PyGenContextManager) manager;
+            if (excValue == null) {
+                try {
+                    cm.generator.send(null, line);
+                    throw new MiniError(line, "RuntimeError",
+                            "مدير السياق أنتج أكثر من قيمة واحدة بـ yield");
+                } catch (MiniError e) {
+                    if ("StopIteration".equals(e.pyType)
+                            || "StopAsyncIteration".equals(e.pyType)) {
+                        return false;
+                    }
+                    throw e;
+                }
+            }
+            MiniError err = excValue instanceof MiniError
+                    ? (MiniError) excValue
+                    : toMiniError(interp, excValue, line);
+            try {
+                cm.generator.throwInto(err, line);
+                throw new MiniError(line, "RuntimeError",
+                        "مدير السياق أنتج أكثر من قيمة واحدة بـ yield");
+            } catch (MiniError e) {
+                if (e == err) return false;
+                if ("StopIteration".equals(e.pyType)
+                        || "StopAsyncIteration".equals(e.pyType)) {
+                    return true;
+                }
+                throw e;
+            }
+        }
+        Object exitFn = getAttr(interp, manager, "__aexit__", line);
+        List<Object> exitArgs = new ArrayList<Object>();
+        exitArgs.add(excType);
+        exitArgs.add(excValue);
+        exitArgs.add(null);
+        Object r = callValue(interp, exitFn, exitArgs, noKwargs(), line);
+        Object suppress = awaitValue(interp, r, line);
+        return truthy(interp, suppress, line);
+    }
+
+    private static Object runTask(Interp interp, PyTask task, int line) {
+        if (task.done) {
+            if (task.cancelled) {
+                throw new MiniError(line, "CancelledError", "المهمة أُلغيت");
+            }
+            if (task.error != null) throw task.error;
+            return task.result;
+        }
+        PyTask previous = interp.currentTask;
+        interp.currentTask = task;
+        try {
+            task.result = executeCoroutine(interp, task.coro, line);
+        } catch (RuntimeException e) {
+            task.error = e;
+            if (e instanceof MiniError
+                    && "CancelledError".equals(((MiniError) e).pyType)) {
+                task.cancelled = true;
+            }
+        } finally {
+            interp.currentTask = previous;
+            task.done = true;
+            interp.pendingTasks.remove(task);
+            List<Object> callbacks = new ArrayList<Object>(task.callbacks);
+            task.callbacks.clear();
+            for (Object cb : callbacks) {
+                callValue(interp, cb, singleArg(task), noKwargs(), line);
+            }
+        }
+        if (task.cancelled) {
+            throw new MiniError(line, "CancelledError", "المهمة أُلغيت");
+        }
+        if (task.error != null) throw task.error;
+        return task.result;
     }
 
     // --------------------------------------------------------------- targets
@@ -4981,6 +6696,28 @@ public final class MiniPython {
         }
         void delete(Interp interp, Env env, int line) {
             Object target = obj.eval(interp, env);
+            if (target instanceof PyInstance) {
+                PyInstance inst = (PyInstance) target;
+                Object[] found = inst.klass.lookupWithOwner(name);
+                if (found != null && found[0] instanceof PyProperty) {
+                    PyProperty prop = (PyProperty) found[0];
+                    if (prop.deleter == null) {
+                        throw new MiniError(line, "AttributeError",
+                                "الخاصية «" + name + "» لا يمكن حذفها");
+                    }
+                    if (prop.deleter.ownerClass == null) {
+                        prop.deleter.ownerClass = (PyClass) found[1];
+                    }
+                    callUserFunction(interp, prop.deleter, inst, noArgs(),
+                            noKwargs(), line);
+                    return;
+                }
+                if (inst.klass.dataclassFields != null
+                        && inst.klass.dataclassFrozen) {
+                    throw new MiniError(line, "AttributeError",
+                            "لا يمكن حذف حقل في dataclass مجمّدة (frozen)");
+                }
+            }
             if (target instanceof PyInstance
                     && ((PyInstance) target).fields.remove(name) != null) return;
             if (target instanceof PyInstance
@@ -5204,9 +6941,20 @@ public final class MiniPython {
         void execInternal(Interp interp, Env env) {
             interp.step(line);
             Object base = null;
+            String typingBase = null;
             if (baseExpr != null) {
                 base = baseExpr.eval(interp, env);
-                if (!(base instanceof PyClass) && !(base instanceof PyType)) {
+                if (base instanceof PyTypingAlias) {
+                    typingBase = ((PyTypingAlias) base).origin;
+                    if (!nameIn(typingBase, "Generic", "Protocol",
+                            "TypedDict", "NamedTuple")) {
+                        throw new MiniError(line, "TypeError",
+                                "لا يمكن الوراثة من typing."
+                                        + typingBase + " هنا");
+                    }
+                    base = null;
+                } else if (!(base instanceof PyClass)
+                        && !(base instanceof PyType)) {
                     throw new MiniError(line, "TypeError",
                             "الفئة الأب يجب أن تكون فئة");
                 }
@@ -5221,6 +6969,20 @@ public final class MiniPython {
             execBody(interp, classEnv, body);
             PyClass klass = new PyClass(name,
                     new LinkedHashMap<String, Object>(classEnv.vars), base);
+            klass.annotations = new LinkedHashMap<String, Object>(
+                    classEnv.annotations);
+            if ("TypedDict".equals(typingBase)) klass.isTypedDict = true;
+            if ("NamedTuple".equals(typingBase)) {
+                klass.namedTupleFields = new ArrayList<String>(
+                        classEnv.annotations.keySet());
+                klass.namedTupleDefaults = new LinkedHashMap<String, Object>();
+                for (String f : klass.namedTupleFields) {
+                    if (classEnv.vars.containsKey(f)) {
+                        klass.namedTupleDefaults.put(f, classEnv.vars.get(f));
+                    }
+                }
+            }
+            finishClassCreation(interp, klass, line);
             for (Object attr : klass.attrs.values()) {
                 if (attr instanceof PyFunction) ((PyFunction) attr).ownerClass = klass;
                 else if (attr instanceof PyStaticMethod) {
@@ -5341,10 +7103,7 @@ public final class MiniPython {
             }
         }
         private Object exceptionValue(MiniError e) {
-            if (e.pyValue != null) return e.pyValue;
-            List<Object> args = new ArrayList<Object>();
-            if (e.getMessage() != null && !e.getMessage().isEmpty()) args.add(e.getMessage());
-            return new PyException(e.pyType, e.getMessage(), new PyTuple(args));
+            return exceptionObject(e);
         }
         private boolean handlerMatches(Interp interp, Env env, Handler handler, MiniError e) {
             if (handler.typeExpr == null) return true;
@@ -5527,6 +7286,418 @@ public final class MiniPython {
             interp.step(line);
             if ("break".equals(kind)) throw new BreakSignal(line);
             if ("continue".equals(kind)) throw new ContinueSignal(line);
+        }
+    }
+
+    /** Annotated assignment: name: annotation [= value]. */
+    private static final class AnnAssignStmt extends Stmt {
+        final String name; // simple name, or null for complex target
+        final Target target; // complex target, or null
+        final Expr annotation;
+        final Expr value; // may be null
+        AnnAssignStmt(String name, Expr annotation, Expr value, int line) {
+            this(name, null, annotation, value, line);
+        }
+        AnnAssignStmt(String name, Target target, Expr annotation,
+                      Expr value, int line) {
+            super(line); this.name = name; this.target = target;
+            this.annotation = annotation; this.value = value;
+        }
+        void execInternal(Interp interp, Env env) {
+            interp.step(line);
+            Object ann = annotation.eval(interp, env);
+            if (name != null && (env.isClass || env.parent == null)) {
+                env.annotations.put(name, ann);
+            }
+            if (value != null) {
+                Object v = value.eval(interp, env);
+                if (target != null) target.assign(interp, env, v, line);
+                else env.assign(name, v, line);
+            }
+        }
+    }
+
+    private static final class AsyncWithStmt extends Stmt {
+        final List<Expr> managers;
+        final List<Target> targets;
+        final List<Stmt> body;
+        AsyncWithStmt(List<Expr> managers, List<Target> targets,
+                      List<Stmt> body, int line) {
+            super(line); this.managers = managers; this.targets = targets;
+            this.body = body;
+        }
+        void execInternal(Interp interp, Env env) {
+            interp.step(line);
+            execWith(interp, env, 0);
+        }
+        private void execWith(Interp interp, Env env, int idx) {
+            if (idx >= managers.size()) {
+                execBody(interp, env, body);
+                return;
+            }
+            Object manager = managers.get(idx).eval(interp, env);
+            Object entered = asyncEnter(interp, manager, line);
+            if (targets.get(idx) != null) {
+                targets.get(idx).assign(interp, env, entered, line);
+            }
+            Throwable pending = null;
+            try {
+                execWith(interp, env, idx + 1);
+            } catch (RuntimeException | Error t) {
+                pending = t;
+            }
+            if (pending instanceof MiniError && !((MiniError) pending).fatal) {
+                MiniError e = (MiniError) pending;
+                Object excType = TYPES.containsKey(e.pyType)
+                        ? TYPES.get(e.pyType) : TYPES.get("Exception");
+                boolean suppress = asyncExit(interp, manager, excType,
+                        exceptionObject(e), line);
+                if (suppress) return;
+                throw e;
+            }
+            asyncExit(interp, manager, null, null, line);
+            if (pending instanceof RuntimeException) {
+                throw (RuntimeException) pending;
+            }
+            if (pending instanceof Error) throw (Error) pending;
+        }
+    }
+
+    private static final class AsyncForStmt extends Stmt {
+        final Target target;
+        final Expr iterable;
+        final List<Stmt> body;
+        final List<Stmt> elseBody;
+        AsyncForStmt(Target target, Expr iterable, List<Stmt> body,
+                     List<Stmt> elseBody, int line) {
+            super(line); this.target = target; this.iterable = iterable;
+            this.body = body; this.elseBody = elseBody;
+        }
+        void execInternal(Interp interp, Env env) {
+            interp.step(line);
+            Object ait = asyncIteratorOf(interp,
+                    iterable.eval(interp, env), line);
+            int iterations = 0;
+            boolean broke = false;
+            while (true) {
+                if (++iterations > MAX_LOOP_ITERATIONS) {
+                    throw limitError(line, "تجاوز حد تكرار الحلقة المسموح ("
+                            + MAX_LOOP_ITERATIONS + " مرة)");
+                }
+                interp.step(line);
+                Object item;
+                try {
+                    item = awaitValue(interp,
+                            new PyAwaitable("anext", ait, null, false), line);
+                } catch (MiniError e) {
+                    if ("StopAsyncIteration".equals(e.pyType) && !e.fatal) {
+                        break;
+                    }
+                    throw e;
+                }
+                target.assign(interp, env, item, line);
+                try {
+                    execBody(interp, env, body);
+                } catch (BreakSignal b) {
+                    broke = true;
+                    break;
+                } catch (ContinueSignal c) {
+                    // next iteration
+                }
+            }
+            if (!broke && elseBody != null) execBody(interp, env, elseBody);
+        }
+    }
+
+    // ------------------------------------------------------------ match/case
+
+    private static abstract class MatchPattern {
+        abstract boolean matches(Interp interp, Env env, Object subject,
+                                 Map<String, Object> bindings, int line);
+    }
+
+    private static final class LiteralPattern extends MatchPattern {
+        final Object value;
+        LiteralPattern(Object value) { this.value = value; }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            if (value == null || value instanceof Boolean) {
+                return subject == value
+                        || (value instanceof Boolean
+                                && value.equals(subject));
+            }
+            return valuesEqual(interp, subject, value, line);
+        }
+    }
+
+    private static final class CapturePattern extends MatchPattern {
+        final String name; // null = wildcard _
+        CapturePattern(String name) { this.name = name; }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            if (name != null) bindings.put(name, subject);
+            return true;
+        }
+    }
+
+    private static final class ValuePattern extends MatchPattern {
+        final Expr expr;
+        ValuePattern(Expr expr) { this.expr = expr; }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            return valuesEqual(interp, subject, expr.eval(interp, env), line);
+        }
+    }
+
+    private static final class OrPattern extends MatchPattern {
+        final List<MatchPattern> alternatives;
+        OrPattern(List<MatchPattern> alternatives) {
+            this.alternatives = alternatives;
+        }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            for (MatchPattern alt : alternatives) {
+                Map<String, Object> trial =
+                        new LinkedHashMap<String, Object>(bindings);
+                if (alt.matches(interp, env, subject, trial, line)) {
+                    bindings.clear();
+                    bindings.putAll(trial);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static final class AsPattern extends MatchPattern {
+        final MatchPattern inner;
+        final String name;
+        AsPattern(MatchPattern inner, String name) {
+            this.inner = inner; this.name = name;
+        }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            if (!inner.matches(interp, env, subject, bindings, line)) {
+                return false;
+            }
+            bindings.put(name, subject);
+            return true;
+        }
+    }
+
+    private static final class SequencePattern extends MatchPattern {
+        final List<MatchPattern> elements;
+        final int starIndex; // -1 none; element there is CapturePattern
+        SequencePattern(List<MatchPattern> elements, int starIndex) {
+            this.elements = elements; this.starIndex = starIndex;
+        }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            List<Object> items;
+            if (subject instanceof PyList) items = ((PyList) subject).items;
+            else if (subject instanceof PyTuple) {
+                items = ((PyTuple) subject).items;
+            } else if (subject instanceof PyInstance
+                    && ((PyInstance) subject).klass.namedTupleFields != null) {
+                PyInstance inst = (PyInstance) subject;
+                items = new ArrayList<Object>();
+                for (String f : inst.klass.namedTupleFields) {
+                    items.add(inst.fields.get(f));
+                }
+            } else if (subject instanceof PyRange) {
+                items = materialize(interp, subject, line);
+            } else {
+                return false;
+            }
+            if (starIndex < 0) {
+                if (items.size() != elements.size()) return false;
+                for (int i = 0; i < elements.size(); i++) {
+                    if (!elements.get(i).matches(interp, env, items.get(i),
+                            bindings, line)) return false;
+                }
+                return true;
+            }
+            int fixed = elements.size() - 1;
+            if (items.size() < fixed) return false;
+            for (int i = 0; i < starIndex; i++) {
+                if (!elements.get(i).matches(interp, env, items.get(i),
+                        bindings, line)) return false;
+            }
+            int tail = elements.size() - starIndex - 1;
+            List<Object> starred = new ArrayList<Object>(
+                    items.subList(starIndex, items.size() - tail));
+            if (!elements.get(starIndex).matches(interp, env,
+                    new PyList(starred), bindings, line)) return false;
+            for (int i = 0; i < tail; i++) {
+                if (!elements.get(starIndex + 1 + i).matches(interp, env,
+                        items.get(items.size() - tail + i), bindings, line)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static final class MappingPattern extends MatchPattern {
+        final List<Expr> keys;
+        final List<MatchPattern> values;
+        final String restName; // **rest or null
+        MappingPattern(List<Expr> keys, List<MatchPattern> values, String restName) {
+            this.keys = keys; this.values = values; this.restName = restName;
+        }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            if (!(subject instanceof PyDict)) return false;
+            PyDict dict = (PyDict) subject;
+            List<Object> matchedKeys = new ArrayList<Object>();
+            for (int i = 0; i < keys.size(); i++) {
+                Object key = keys.get(i).eval(interp, env);
+                if (!dict.has(key, line)) return false;
+                matchedKeys.add(key);
+                if (!values.get(i).matches(interp, env, dict.get(key, line),
+                        bindings, line)) return false;
+            }
+            if (restName != null) {
+                PyDict rest = new PyDict();
+                for (int i = 0; i < dict.size(); i++) {
+                    Object k = dict.keys.get(i);
+                    boolean matched = false;
+                    for (Object mk : matchedKeys) {
+                        if (valuesEqual(interp, k, mk, line)) matched = true;
+                    }
+                    if (!matched) rest.put(k, dict.values.get(i), line);
+                }
+                bindings.put(restName, rest);
+            }
+            return true;
+        }
+    }
+
+    private static final class ClassPattern extends MatchPattern {
+        final Expr classExpr;
+        final List<MatchPattern> positional;
+        final List<String> kwNames;
+        final List<MatchPattern> kwPatterns;
+        ClassPattern(Expr classExpr, List<MatchPattern> positional,
+                     List<String> kwNames, List<MatchPattern> kwPatterns) {
+            this.classExpr = classExpr; this.positional = positional;
+            this.kwNames = kwNames; this.kwPatterns = kwPatterns;
+        }
+        boolean matches(Interp interp, Env env, Object subject,
+                        Map<String, Object> bindings, int line) {
+            Object cls = classExpr.eval(interp, env);
+            if (!isInstance(interp, subject, cls, line)) return false;
+            if (!positional.isEmpty()) {
+                List<String> attrNames = null;
+                if (cls instanceof PyType && positional.size() == 1
+                        && nameIn(((PyType) cls).name, "int", "float", "str",
+                                "bool", "list", "dict", "set", "tuple",
+                                "bytes")) {
+                    return positional.get(0).matches(interp, env, subject,
+                            bindings, line)
+                            && matchKeywords(interp, env, subject,
+                                    bindings, line);
+                }
+                if (cls instanceof PyClass) {
+                    PyClass pc = (PyClass) cls;
+                    if (pc.dataclassFields != null) {
+                        attrNames = new ArrayList<String>();
+                        for (DataclassField f : pc.dataclassFields) {
+                            if (f.init && !f.kwOnly) attrNames.add(f.name);
+                        }
+                    } else if (pc.namedTupleFields != null) {
+                        attrNames = pc.namedTupleFields;
+                    } else {
+                        Object ma = null;
+                        try {
+                            ma = getAttr(interp, pc, "__match_args__", line);
+                        } catch (MiniError ignored) {
+                            ma = null;
+                        }
+                        if (ma instanceof PyTuple) {
+                            attrNames = new ArrayList<String>();
+                            for (Object o : ((PyTuple) ma).items) {
+                                attrNames.add(stringArg(o, line,
+                                        "__match_args__"));
+                            }
+                        }
+                    }
+                }
+                if (attrNames == null
+                        || positional.size() > attrNames.size()) {
+                    throw new MiniError(line, "TypeError",
+                            "نمط فئة بوسائط موضعية يحتاج __match_args__");
+                }
+                for (int i = 0; i < positional.size(); i++) {
+                    Object attrValue;
+                    try {
+                        attrValue = getAttr(interp, subject,
+                                attrNames.get(i), line);
+                    } catch (MiniError e) {
+                        if ("AttributeError".equals(e.pyType)) return false;
+                        throw e;
+                    }
+                    if (!positional.get(i).matches(interp, env, attrValue,
+                            bindings, line)) return false;
+                }
+            }
+            return matchKeywords(interp, env, subject, bindings, line);
+        }
+        private boolean matchKeywords(Interp interp, Env env, Object subject,
+                                      Map<String, Object> bindings,
+                                      int line) {
+            for (int i = 0; i < kwNames.size(); i++) {
+                Object attrValue;
+                try {
+                    attrValue = getAttr(interp, subject, kwNames.get(i), line);
+                } catch (MiniError e) {
+                    if ("AttributeError".equals(e.pyType)) return false;
+                    throw e;
+                }
+                if (!kwPatterns.get(i).matches(interp, env, attrValue,
+                        bindings, line)) return false;
+            }
+            return true;
+        }
+    }
+
+    private static final class MatchStmt extends Stmt {
+        static final class Case {
+            final MatchPattern pattern;
+            final Expr guard; // may be null
+            final List<Stmt> body;
+            Case(MatchPattern pattern, Expr guard, List<Stmt> body) {
+                this.pattern = pattern; this.guard = guard; this.body = body;
+            }
+        }
+        final Expr subject;
+        final List<Case> cases;
+        MatchStmt(Expr subject, List<Case> cases, int line) {
+            super(line); this.subject = subject; this.cases = cases;
+        }
+        void execInternal(Interp interp, Env env) {
+            interp.step(line);
+            Object value = subject.eval(interp, env);
+            for (Case c : cases) {
+                Map<String, Object> bindings =
+                        new LinkedHashMap<String, Object>();
+                if (!c.pattern.matches(interp, env, value, bindings, line)) {
+                    continue;
+                }
+                if (c.guard != null) {
+                    Env guardEnv = new Env(env);
+                    guardEnv.vars.putAll(bindings);
+                    if (!truthy(interp, c.guard.eval(interp, guardEnv),
+                            line)) {
+                        continue;
+                    }
+                }
+                for (Map.Entry<String, Object> e : bindings.entrySet()) {
+                    env.assign(e.getKey(), e.getValue(), line);
+                }
+                execBody(interp, env, c.body);
+                return;
+            }
         }
     }
 
@@ -5809,7 +7980,63 @@ public final class MiniPython {
                 List<Stmt> elseBody = parseLoopElse(indent);
                 return new ForStmt(target, iterable, body, elseBody, no);
             }
-            if ("def".equals(first)) return parseDef(text, no, indent);
+            if ("async".equals(first)) {
+                String rest = text.substring("async".length()).trim();
+                String second = firstWord(rest);
+                if ("def".equals(second)) return parseDef(rest, no, indent, true);
+                if ("with".equals(second)) {
+                    String[] h = splitHeader(rest, no);
+                    String head = h[0].trim().substring("with".length()).trim();
+                    List<Expr> managers = new ArrayList<Expr>();
+                    List<Target> targets = new ArrayList<Target>();
+                    for (String part : splitTopLevel(head, ',')) {
+                        String item = part.trim();
+                        if (item.isEmpty()) continue;
+                        int asAt = topLevelKeywordIndex(item, "as");
+                        if (asAt > 0) {
+                            managers.add(parseExpr(
+                                    item.substring(0, asAt).trim(), no));
+                            targets.add(parseTargetText(
+                                    item.substring(asAt + 2).trim(), no));
+                        } else {
+                            managers.add(parseExpr(item, no));
+                            targets.add(null);
+                        }
+                    }
+                    List<Stmt> body = parseBody(new Line(indent, text, no), h[1]);
+                    return new AsyncWithStmt(managers, targets, body, no);
+                }
+                if ("for".equals(second)) {
+                    String[] h = splitHeader(rest, no);
+                    String head = h[0].trim();
+                    String forRest = head.substring("for".length()).trim();
+                    int inAt = topLevelKeywordIndex(forRest, "in");
+                    if (inAt <= 0) {
+                        throw new MiniError(no, "SyntaxError",
+                                "صيغة async for غير صحيحة");
+                    }
+                    Target target = parseTargetText(
+                            forRest.substring(0, inAt).trim(), no);
+                    Expr iterable = parseExpr(
+                            forRest.substring(inAt + 2).trim(), no);
+                    List<Stmt> body = parseBody(new Line(indent, text, no), h[1]);
+                    List<Stmt> elseBody = parseLoopElse(indent);
+                    return new AsyncForStmt(target, iterable, body,
+                            elseBody, no);
+                }
+                throw new MiniError(no, "SyntaxError",
+                        "async تُستخدم مع def أو with أو for فقط");
+            }
+            if ("match".equals(first) && idx < lines.size()
+                    && lines.get(idx).indent > indent
+                    && "case".equals(firstWord(lines.get(idx).text))) {
+                return parseMatch(text, no, indent);
+            }
+            if ("case".equals(first) && text.trim().endsWith(":")) {
+                throw new MiniError(no, "SyntaxError",
+                        "«case» دون match قبلها");
+            }
+            if ("def".equals(first)) return parseDef(text, no, indent, false);
             if ("class".equals(first)) return parseClass(text, no, indent);
             if ("try".equals(first)) return parseTry(text, no, indent);
             if ("with".equals(first)) return parseWith(text, no, indent);
@@ -5880,7 +8107,8 @@ public final class MiniPython {
                 }
                 if (idx >= lines.size() || lines.get(idx).indent != indent
                         || !("def".equals(firstWord(lines.get(idx).text))
-                                || "class".equals(firstWord(lines.get(idx).text)))) {
+                                || "class".equals(firstWord(lines.get(idx).text))
+                                || lines.get(idx).text.startsWith("async def "))) {
                     throw new MiniError(no, "SyntaxError",
                             "المزخرف يجب أن يسبق def أو class مباشرة");
                 }
@@ -5901,22 +8129,61 @@ public final class MiniPython {
                 return new BlockStmt(stmts, no);
             }
 
-            // Annotated assignment: name: type [= value]
-            if (isName(first)) {
-                String afterName = text.substring(first.length()).trim();
-                if (afterName.startsWith(":") && !afterName.startsWith("::")) {
-                    String rest = afterName.substring(1);
-                    int eq = assignmentIndex(rest);
-                    if (eq < 0) {
-                        return new FlowStmt("pass", no);
+            // Annotated assignment: target: type [= value]
+            if (isName(first) && !isKeyword(first)) {
+                int colon = -1;
+                for (int i = 0; i < text.length(); i++) {
+                    int found = topLevelIndexOf(text.substring(i), ':');
+                    if (found < 0) break;
+                    int at = i + found;
+                    if (at + 1 < text.length()
+                            && text.charAt(at + 1) == '=') {
+                        i = at + 1;
+                        continue;
                     }
-                    String rhs = rest.substring(eq + 1).trim();
-                    if (rhs.isEmpty()) {
-                        throw new MiniError(no, "SyntaxError", "ينقص التعبير بعد علامة الإسناد");
+                    colon = at;
+                    break;
+                }
+                if (colon > 0) {
+                    String lhs = text.substring(0, colon).trim();
+                    boolean simple = isName(lhs);
+                    if (simple || lhs.contains(".") || lhs.contains("[")) {
+                        Target target = null;
+                        boolean targetOk = simple;
+                        if (!simple) {
+                            try {
+                                target = parseTargetText(lhs, no);
+                                targetOk = true;
+                            } catch (MiniError e) {
+                                targetOk = false;
+                            }
+                        }
+                        if (targetOk) {
+                            String rest = text.substring(colon + 1);
+                            int eq = assignmentIndex(rest);
+                            String annText = (eq < 0 ? rest
+                                    : rest.substring(0, eq)).trim();
+                            if (annText.isEmpty()) {
+                                throw new MiniError(no, "SyntaxError",
+                                        "ينقص نوع التعليق بعد «:»");
+                            }
+                            Expr ann = parseExpr(annText, no);
+                            if (eq < 0) {
+                                if (!simple) {
+                                    throw new MiniError(no, "SyntaxError",
+                                            "الإسناد المعلّق لهدف مركب يحتاج قيمة");
+                                }
+                                return new AnnAssignStmt(lhs, ann, null, no);
+                            }
+                            String rhs = rest.substring(eq + 1).trim();
+                            if (rhs.isEmpty()) {
+                                throw new MiniError(no, "SyntaxError",
+                                        "ينقص التعبير بعد علامة الإسناد");
+                            }
+                            return new AnnAssignStmt(simple ? lhs : null,
+                                    target, ann, parseTupleExpr(rhs, no), no);
+                        }
                     }
-                    List<Target> targets = new ArrayList<Target>();
-                    targets.add(new NameTarget(first));
-                    return new AssignStmt(targets, null, parseTupleExpr(rhs, no), no);
                 }
             }
 
@@ -6203,6 +8470,350 @@ public final class MiniPython {
             return new FromImportStmt(module, names, no);
         }
 
+        private Stmt parseMatch(String text, int no, int indent) {
+            String[] h = splitHeader(text, no);
+            String subjectText = h[0].trim().substring("match".length()).trim();
+            if (subjectText.isEmpty()) {
+                throw new MiniError(no, "SyntaxError", "match تحتاج قيمة");
+            }
+            if (h[1] != null && !h[1].trim().isEmpty()) {
+                throw new MiniError(no, "SyntaxError",
+                        "case يجب أن تكون في سطر مُزاح بعد match");
+            }
+            Expr subject = parseExpr(subjectText, no);
+            int caseIndent = lines.get(idx).indent;
+            List<MatchStmt.Case> cases = new ArrayList<MatchStmt.Case>();
+            while (idx < lines.size() && lines.get(idx).indent == caseIndent
+                    && "case".equals(firstWord(lines.get(idx).text))) {
+                Line caseLine = lines.get(idx);
+                idx++;
+                String[] ch = splitHeader(caseLine.text, caseLine.no);
+                String head = ch[0].trim().substring("case".length()).trim();
+                if (head.isEmpty()) {
+                    throw new MiniError(caseLine.no, "SyntaxError",
+                            "case تحتاج نمطًا");
+                }
+                String patternText = head;
+                Expr guard = null;
+                int ifAt = topLevelKeywordIndex(head, "if");
+                if (ifAt > 0) {
+                    patternText = head.substring(0, ifAt).trim();
+                    String guardText = head.substring(ifAt + 2).trim();
+                    if (guardText.isEmpty()) {
+                        throw new MiniError(caseLine.no, "SyntaxError",
+                                "ينقص شرط if بعد case");
+                    }
+                    guard = parseExpr(guardText, caseLine.no);
+                }
+                MatchPattern pattern = new PatternParser(
+                        tokenize(patternText, caseLine.no), caseLine.no)
+                        .parsePatternTop();
+                List<Stmt> body = parseBody(caseLine, ch[1]);
+                cases.add(new MatchStmt.Case(pattern, guard, body));
+                if (cases.size() > 200) {
+                    throw new MiniError(no, "SyntaxError", "حالات case كثيرة جدًا");
+                }
+            }
+            if (cases.isEmpty()) {
+                throw new MiniError(no, "SyntaxError",
+                        "match تحتاج case واحدة على الأقل");
+            }
+            return new MatchStmt(subject, cases, no);
+        }
+
+        /** Recursive-descent parser for match patterns over expression tokens. */
+        private final class PatternParser {
+            final List<Tok> toks;
+            final int line;
+            int pos = 0;
+            PatternParser(List<Tok> toks, int line) {
+                this.toks = toks; this.line = line;
+            }
+            Tok peek() { return toks.get(pos); }
+            Tok peekAt(int off) {
+                return toks.get(Math.min(pos + off, toks.size() - 1));
+            }
+            Tok next() { return toks.get(pos++); }
+            boolean isOp(String op) {
+                return "OP".equals(peek().kind) && op.equals(peek().text);
+            }
+            boolean eatOp(String op) {
+                if (isOp(op)) { pos++; return true; }
+                return false;
+            }
+            void expectOp(String op) {
+                if (!eatOp(op)) {
+                    throw new MiniError(line, "SyntaxError",
+                            "نمط match غير صحيح، يُتوقع «" + op + "»");
+                }
+            }
+            MatchPattern parsePatternTop() {
+                MatchPattern p = parseOrPattern();
+                if (!"EOF".equals(peek().kind)) {
+                    throw new MiniError(line, "SyntaxError",
+                            "جزء زائد في نمط case: «" + peek().text + "»");
+                }
+                return p;
+            }
+            MatchPattern parseOrPattern() {
+                MatchPattern first = parseAsPattern();
+                if (!isOp("|")) return first;
+                List<MatchPattern> alts = new ArrayList<MatchPattern>();
+                alts.add(first);
+                while (eatOp("|")) alts.add(parseAsPattern());
+                return new OrPattern(alts);
+            }
+            MatchPattern parseAsPattern() {
+                MatchPattern p = parsePrimaryPattern();
+                if ("NAME".equals(peek().kind) && "as".equals(peek().text)) {
+                    next();
+                    if (!"NAME".equals(peek().kind)
+                            || isKeyword(peek().text)
+                            || "_".equals(peek().text)) {
+                        throw new MiniError(line, "SyntaxError",
+                                "اسم غير صالح بعد as في النمط");
+                    }
+                    return new AsPattern(p, next().text);
+                }
+                return p;
+            }
+            MatchPattern parsePrimaryPattern() {
+                Tok t = peek();
+                if (isOp("-") || isOp("+")) {
+                    String sign = next().text;
+                    Tok num = next();
+                    if (!"NUM".equals(num.kind)) {
+                        throw new MiniError(line, "SyntaxError",
+                                "نمط عددي غير صحيح");
+                    }
+                    Object v = num.value;
+                    if ("-".equals(sign)) {
+                        v = v instanceof Double
+                                ? (Object) (-(Double) v)
+                                : (Object) (-(Long) v);
+                    }
+                    return new LiteralPattern(v);
+                }
+                if ("NUM".equals(t.kind) || "STR".equals(t.kind)
+                        || "BYTES".equals(t.kind)) {
+                    next();
+                    Object v = t.value;
+                    if ("STR".equals(t.kind)) {
+                        StringBuilder sb = new StringBuilder((String) v);
+                        while ("STR".equals(peek().kind)) {
+                            sb.append((String) next().value);
+                        }
+                        v = sb.toString();
+                    }
+                    return new LiteralPattern(v);
+                }
+                if (eatOp("[")) {
+                    return parseSequencePattern("]");
+                }
+                if (eatOp("(")) {
+                    if (eatOp(")")) {
+                        return new SequencePattern(
+                                new ArrayList<MatchPattern>(), -1);
+                    }
+                    MatchPattern first = parseOrPattern();
+                    if (eatOp(",")) {
+                        List<MatchPattern> elements = new ArrayList<MatchPattern>();
+                        elements.add(first);
+                        int star = -1;
+                        while (!isOp(")")) {
+                            if (eatOp("*")) {
+                                star = elements.size();
+                                elements.add(parseStarCapture());
+                            } else {
+                                elements.add(parseOrPattern());
+                            }
+                            if (!eatOp(",")) break;
+                        }
+                        expectOp(")");
+                        return new SequencePattern(elements, star);
+                    }
+                    expectOp(")");
+                    return first;
+                }
+                if (eatOp("{")) {
+                    return parseMappingPattern();
+                }
+                if ("NAME".equals(t.kind)) {
+                    String name = t.text;
+                    if ("True".equals(name)) {
+                        next(); return new LiteralPattern(Boolean.TRUE);
+                    }
+                    if ("False".equals(name)) {
+                        next(); return new LiteralPattern(Boolean.FALSE);
+                    }
+                    if ("None".equals(name)) {
+                        next(); return new LiteralPattern(null);
+                    }
+                    if ("_".equals(name)) {
+                        next(); return new CapturePattern(null);
+                    }
+                    if (isKeyword(name)) {
+                        throw new MiniError(line, "SyntaxError",
+                                "نمط غير صالح: «" + name + "»");
+                    }
+                    // dotted value or class pattern
+                    Expr expr = new Var(name, line);
+                    next();
+                    boolean dotted = false;
+                    while (isOp(".") && "NAME".equals(peekAt(1).kind)) {
+                        next();
+                        expr = new Attr(expr, next().text, line);
+                        dotted = true;
+                    }
+                    if (eatOp("(")) {
+                        List<MatchPattern> positional = new ArrayList<MatchPattern>();
+                        List<String> kwNames = new ArrayList<String>();
+                        List<MatchPattern> kwPatterns = new ArrayList<MatchPattern>();
+                        if (!isOp(")")) {
+                            while (true) {
+                                if ("NAME".equals(peek().kind)
+                                        && !isKeyword(peek().text)
+                                        && "OP".equals(peekAt(1).kind)
+                                        && "=".equals(peekAt(1).text)) {
+                                    kwNames.add(next().text);
+                                    next();
+                                    kwPatterns.add(parseOrPattern());
+                                } else {
+                                    if (!kwNames.isEmpty()) {
+                                        throw new MiniError(line,
+                                                "SyntaxError",
+                                                "نمط موضعي بعد نمط مسمى");
+                                    }
+                                    positional.add(parseOrPattern());
+                                }
+                                if (eatOp(",")) {
+                                    if (isOp(")")) break;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        expectOp(")");
+                        return new ClassPattern(expr, positional,
+                                kwNames, kwPatterns);
+                    }
+                    if (dotted) return new ValuePattern(expr);
+                    return new CapturePattern(name);
+                }
+                if (isOp("...")) {
+                    next();
+                    return new LiteralPattern(ELLIPSIS);
+                }
+                throw new MiniError(line, "SyntaxError",
+                        "نمط case غير مفهوم: «" + t.text + "»");
+            }
+            MatchPattern parseStarCapture() {
+                if (!"NAME".equals(peek().kind) || isKeyword(peek().text)) {
+                    throw new MiniError(line, "SyntaxError",
+                            "بعد * في النمط يُتوقع اسم أو _");
+                }
+                String name = next().text;
+                return new CapturePattern("_".equals(name) ? null : name);
+            }
+            MatchPattern parseSequencePattern(String close) {
+                List<MatchPattern> elements = new ArrayList<MatchPattern>();
+                int star = -1;
+                if (!isOp(close)) {
+                    while (true) {
+                        if (eatOp("*")) {
+                            if (star >= 0) {
+                                throw new MiniError(line, "SyntaxError",
+                                        "أكثر من * واحدة في النمط");
+                            }
+                            star = elements.size();
+                            elements.add(parseStarCapture());
+                        } else {
+                            elements.add(parseOrPattern());
+                        }
+                        if (eatOp(",")) {
+                            if (isOp(close)) break;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                expectOp(close);
+                return new SequencePattern(elements, star);
+            }
+            MatchPattern parseMappingPattern() {
+                List<Expr> keys = new ArrayList<Expr>();
+                List<MatchPattern> values = new ArrayList<MatchPattern>();
+                String rest = null;
+                if (!isOp("}")) {
+                    while (true) {
+                        if (eatOp("**")) {
+                            if (!"NAME".equals(peek().kind)
+                                    || isKeyword(peek().text)) {
+                                throw new MiniError(line, "SyntaxError",
+                                        "بعد ** في نمط القاموس يُتوقع اسم");
+                            }
+                            rest = next().text;
+                        } else {
+                            keys.add(parsePatternKey());
+                            expectOp(":");
+                            values.add(parseOrPattern());
+                        }
+                        if (eatOp(",")) {
+                            if (isOp("}")) break;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                expectOp("}");
+                return new MappingPattern(keys, values, rest);
+            }
+            Expr parsePatternKey() {
+                Tok t = peek();
+                if (isOp("-")) {
+                    next();
+                    Tok num = next();
+                    if (!"NUM".equals(num.kind)) {
+                        throw new MiniError(line, "SyntaxError",
+                                "مفتاح نمط غير صحيح");
+                    }
+                    Object v = num.value instanceof Double
+                            ? (Object) (-(Double) num.value)
+                            : (Object) (-(Long) num.value);
+                    return new Literal(v, line);
+                }
+                if ("NUM".equals(t.kind) || "STR".equals(t.kind)) {
+                    next();
+                    return new Literal(t.value, line);
+                }
+                if ("NAME".equals(t.kind)) {
+                    if ("True".equals(t.text)) {
+                        next(); return new Literal(Boolean.TRUE, line);
+                    }
+                    if ("False".equals(t.text)) {
+                        next(); return new Literal(Boolean.FALSE, line);
+                    }
+                    if ("None".equals(t.text)) {
+                        next(); return new Literal(null, line);
+                    }
+                    Expr expr = new Var(next().text, line);
+                    boolean dotted = false;
+                    while (isOp(".") && "NAME".equals(peekAt(1).kind)) {
+                        next();
+                        expr = new Attr(expr, next().text, line);
+                        dotted = true;
+                    }
+                    if (!dotted) {
+                        throw new MiniError(line, "SyntaxError",
+                                "مفتاح نمط القاموس يجب أن يكون قيمة ثابتة أو اسمًا منقّطًا");
+                    }
+                    return expr;
+                }
+                throw new MiniError(line, "SyntaxError",
+                        "مفتاح نمط قاموس غير مفهوم");
+            }
+        }
+
         private Stmt parseClass(String text, int no, int indent) {
             String[] h = splitHeader(text, no);
             String head = h[0].trim().substring("class".length()).trim();
@@ -6233,7 +8844,7 @@ public final class MiniPython {
             return new ClassStmt(name, baseExpr, body, no);
         }
 
-        private Stmt parseDef(String text, int no, int indent) {
+        private Stmt parseDef(String text, int no, int indent, boolean async) {
             String[] h = splitHeader(text, no);
             String head = h[0].trim();
             int open = head.indexOf('(');
@@ -6254,6 +8865,8 @@ public final class MiniPython {
             List<Stmt> body = parseBody(new Line(indent, text, no), h[1]);
             FunctionDef withBody = new FunctionDef(def.name, def.params, def.defaults,
                     def.kwOnly, def.varArg, def.kwArg, body, null, no);
+            withBody.isAsync = async;
+            withBody.isGenerator = containsYield(body);
             return new DefStmt(withBody, no);
         }
 
@@ -6276,7 +8889,18 @@ public final class MiniPython {
         }
 
         private String[] splitHeader(String text, int no) {
-            int colon = topLevelIndexOf(text, ':');
+            int colon = -1;
+            for (int i = 0; i < text.length(); i++) {
+                int found = topLevelIndexOf(text.substring(i), ':');
+                if (found < 0) break;
+                int at = i + found;
+                if (at + 1 < text.length() && text.charAt(at + 1) == '=') {
+                    i = at + 1;
+                    continue;
+                }
+                colon = at;
+                break;
+            }
             if (colon < 0) {
                 throw new MiniError(no, "SyntaxError", "ينقص «:» في نهاية هذا السطر");
             }
@@ -6291,8 +8915,6 @@ public final class MiniPython {
         }
 
         private static boolean isUnsupportedKeyword(String w) {
-            String[] kw = {"yield", "async", "await"};
-            for (String k : kw) if (k.equals(w)) return true;
             return false;
         }
 
@@ -6541,10 +9163,6 @@ public final class MiniPython {
             boolean matched = false;
             for (String op : multi) {
                 if (s.startsWith(op, i)) {
-                    if (":=".equals(op)) {
-                        throw new MiniError(line, "SyntaxError",
-                                "عامل Walrus (:=) غير مدعوم في هذا المفسر الجزئي");
-                    }
                     toks.add(new Tok("OP", op, op));
                     i += op.length();
                     matched = true;
@@ -6675,6 +9293,22 @@ public final class MiniPython {
             enterDepth();
             try {
                 if (isName("lambda")) return parseLambda();
+                if (isName("yield")) {
+                    next();
+                    if (isName("from")) {
+                        next();
+                        return new YieldExpr(parseExpression(), true, line);
+                    }
+                    Tok t = peek();
+                    boolean noValue = "EOF".equals(t.kind)
+                            || ("OP".equals(t.kind) && nameIn(t.text,
+                                    ",", ")", "]", "}", ":", ";"))
+                            || ("NAME".equals(t.kind) && nameIn(t.text,
+                                    "if", "else", "for", "in"));
+                    if (noValue) return new YieldExpr(null, false, line);
+                    return new YieldExpr(parseTupleOrExpression(),
+                            false, line);
+                }
                 Expr value = parseOr();
                 if (isName("if")) {
                     next();
@@ -6791,6 +9425,13 @@ public final class MiniPython {
         }
 
         Expr parseOr() {
+            if ("NAME".equals(peek().kind) && !isKeyword(peek().text)
+                    && "OP".equals(peekAt(1).kind)
+                    && ":=".equals(peekAt(1).text)) {
+                String name = next().text;
+                next(); // :=
+                return new NamedExpr(name, parseExpression(), line);
+            }
             Expr left = parseAnd();
             while (isName("or")) {
                 next();
@@ -6923,6 +9564,15 @@ public final class MiniPython {
         }
 
         Expr parseUnary() {
+            if (isName("await")) {
+                next();
+                enterDepth();
+                try {
+                    return new AwaitExpr(parseUnary(), line);
+                } finally {
+                    exitDepth();
+                }
+            }
             if (isOp("-") || isOp("+") || isOp("~")) {
                 String op = next().text;
                 enterDepth();
@@ -7038,9 +9688,22 @@ public final class MiniPython {
             return new Index(obj, start, line);
         }
 
+        boolean isCompStart() {
+            return isName("for") || (isName("async")
+                    && "NAME".equals(peekAt(1).kind)
+                    && "for".equals(peekAt(1).text));
+        }
+
         List<CompClause> parseCompClauses() {
             List<CompClause> clauses = new ArrayList<CompClause>();
-            while (isName("for")) {
+            while (isName("for") || (isName("async")
+                    && "NAME".equals(peekAt(1).kind)
+                    && "for".equals(peekAt(1).text))) {
+                boolean async = false;
+                if (isName("async")) {
+                    next();
+                    async = true;
+                }
                 next();
                 Target target = parseTarget();
                 if (!isName("in")) {
@@ -7054,7 +9717,10 @@ public final class MiniPython {
                     next();
                     conditions.add(parseOr());
                 }
-                clauses.add(new CompClause(target, iterable, conditions));
+                CompClause clause = new CompClause(target, iterable,
+                        conditions);
+                clause.async = async;
+                clauses.add(clause);
             }
             return clauses;
         }
@@ -7126,24 +9792,7 @@ public final class MiniPython {
         }
 
         private Target parseSingleTarget() {
-            if (!"NAME".equals(peek().kind) || isKeyword(peek().text)) {
-                throw new MiniError(line, "SyntaxError",
-                        "هدف إسناد غير صالح: «" + peek().text + "»");
-            }
-            Expr expr = new Var(next().text, line);
-            while (true) {
-                if (eatOp(".")) {
-                    if (!"NAME".equals(peek().kind)) {
-                        throw new MiniError(line, "SyntaxError", "ينقص اسم الخاصية بعد النقطة");
-                    }
-                    expr = new Attr(expr, next().text, line);
-                } else if (eatOp("[")) {
-                    expr = parseSubscript(expr);
-                    expectOp("]", "ينقص قوس إغلاق «]»");
-                } else {
-                    break;
-                }
-            }
+            Expr expr = parsePostfix();
             if (expr instanceof Var) return new NameTarget(((Var) expr).name);
             if (expr instanceof Attr) {
                 return new AttrTarget(((Attr) expr).obj, ((Attr) expr).name);
@@ -7200,7 +9849,7 @@ public final class MiniPython {
                         return new ListDisplay(new ArrayList<DisplayElement>(), true, line);
                     }
                     Expr first = parseStarredOrExpression();
-                    if (isName("for")) {
+                    if (isCompStart()) {
                         List<CompClause> clauses = parseCompClauses();
                         expectOp(")", "ينقص قوس إغلاق «)»");
                         return new Comprehension("gen", null, first, clauses, line);
@@ -7223,7 +9872,7 @@ public final class MiniPython {
                         return new ListDisplay(new ArrayList<DisplayElement>(), false, line);
                     }
                     Expr first = parseStarredOrExpression();
-                    if (isName("for")) {
+                    if (isCompStart()) {
                         List<CompClause> clauses = parseCompClauses();
                         expectOp("]", "ينقص قوس إغلاق «]»");
                         return new Comprehension("list", null, first, clauses, line);
@@ -7286,7 +9935,7 @@ public final class MiniPython {
             Expr first = parseStarredOrExpression();
             if (eatOp(":")) {
                 Expr value = parseExpression();
-                if (isName("for")) {
+                if (isCompStart()) {
                     List<CompClause> clauses = parseCompClauses();
                     expectOp("}", "ينقص قوس إغلاق «}»");
                     return new Comprehension("dict", first, value, clauses, line);
@@ -7306,7 +9955,7 @@ public final class MiniPython {
                 expectOp("}", "ينقص قوس إغلاق «}»");
                 return new DictDisplay(pairs, line);
             }
-            if (isName("for")) {
+            if (isCompStart()) {
                 List<CompClause> clauses = parseCompClauses();
                 expectOp("}", "ينقص قوس إغلاق «}»");
                 return new Comprehension("set", null, first, clauses, line);
@@ -7345,9 +9994,15 @@ public final class MiniPython {
                     String conversion = null;
                     String formatSpec = null;
                     int splitAt = fStringSplitIndex(inside);
+                    boolean debugEquals = false;
                     if (splitAt >= 0) {
                         exprText = inside.substring(0, splitAt);
                         String rest = inside.substring(splitAt);
+                        if (rest.startsWith("=")
+                                && !rest.startsWith("==")) {
+                            debugEquals = true;
+                            rest = rest.substring(1);
+                        }
                         if (rest.startsWith("!")) {
                             if (rest.length() < 2
                                     || "rsa".indexOf(rest.charAt(1)) < 0) {
@@ -7368,6 +10023,12 @@ public final class MiniPython {
                     if (exprText.isEmpty()) {
                         throw new MiniError(line, "SyntaxError",
                                 "تعبير فارغ داخل f-string");
+                    }
+                    if (debugEquals) {
+                        literal.append(exprText).append('=');
+                        if (conversion == null && formatSpec == null) {
+                            conversion = "r";
+                        }
                     }
                     if (literal.length() > 0) {
                         parts.add(isRaw ? literal.toString() : unescape(literal.toString()));
@@ -7418,9 +10079,16 @@ public final class MiniPython {
                 } else if (c == '\'' || c == '"') quote = c;
                 else if (c == '{' || c == '[' || c == '(') depth++;
                 else if (c == '}' || c == ']' || c == ')') depth--;
-                else if (depth == 0 && c == ':') {
+                else if (depth == 0 && c == ':'
+                        && !(i + 1 < inside.length()
+                                && inside.charAt(i + 1) == '=')) {
                     // Slice colon inside [] is at depth>0; a bare ':' starts the spec
                     // unless it belongs to a lambda or dict, which need brackets here.
+                    return i;
+                } else if (depth == 0 && c == '='
+                        && (i + 1 >= inside.length()
+                                || inside.charAt(i + 1) != '=')
+                        && (i == 0 || "<>!:".indexOf(inside.charAt(i - 1)) < 0)) {
                     return i;
                 } else if (depth == 0 && c == '!' && i + 1 < inside.length()
                         && "rsa".indexOf(inside.charAt(i + 1)) >= 0
@@ -7440,6 +10108,2491 @@ public final class MiniPython {
             throw new MiniError(line, "SyntaxError", "استخدام * خارج سياق الفك");
         }
     }
+    // --------------------------------- generators/async/match/dataclass/typing
+    // Safe simulations only: no real files, network, processes or Java
+    // reflection. Generators run on bounded daemon threads with a strict
+    // handshake; async runs sequentially on a virtual clock.
+
+    /** True if the body contains yield outside nested def/class/lambda. */
+    private static boolean containsYield(List<Stmt> body) {
+        for (Stmt stmt : body) if (stmtContainsYield(stmt)) return true;
+        return false;
+    }
+
+    private static boolean stmtContainsYield(Stmt stmt) {
+        if (stmt instanceof DefStmt || stmt instanceof ClassStmt) return false;
+        if (stmt instanceof DecoratedStmt) return false;
+        if (stmt instanceof ExprStmt) {
+            return exprContainsYield(((ExprStmt) stmt).expr);
+        }
+        if (stmt instanceof AssignStmt) {
+            return exprContainsYield(((AssignStmt) stmt).expr);
+        }
+        if (stmt instanceof AnnAssignStmt) {
+            AnnAssignStmt a = (AnnAssignStmt) stmt;
+            return exprContainsYield(a.annotation)
+                    || (a.value != null && exprContainsYield(a.value));
+        }
+        if (stmt instanceof IfStmt) {
+            IfStmt s = (IfStmt) stmt;
+            for (Expr c : s.conditions) {
+                if (c != null && exprContainsYield(c)) return true;
+            }
+            for (List<Stmt> b : s.bodies) if (containsYield(b)) return true;
+            return false;
+        }
+        if (stmt instanceof WhileStmt) {
+            WhileStmt s = (WhileStmt) stmt;
+            return exprContainsYield(s.condition) || containsYield(s.body)
+                    || (s.elseBody != null && containsYield(s.elseBody));
+        }
+        if (stmt instanceof ForStmt) {
+            ForStmt s = (ForStmt) stmt;
+            return exprContainsYield(s.iterable) || containsYield(s.body)
+                    || (s.elseBody != null && containsYield(s.elseBody));
+        }
+        if (stmt instanceof AsyncForStmt) {
+            AsyncForStmt s = (AsyncForStmt) stmt;
+            return exprContainsYield(s.iterable) || containsYield(s.body)
+                    || (s.elseBody != null && containsYield(s.elseBody));
+        }
+        if (stmt instanceof TryStmt) {
+            TryStmt s = (TryStmt) stmt;
+            if (containsYield(s.body)) return true;
+            for (TryStmt.Handler h : s.handlers) {
+                if (containsYield(h.body)) return true;
+            }
+            return (s.elseBody != null && containsYield(s.elseBody))
+                    || (s.finallyBody != null && containsYield(s.finallyBody));
+        }
+        if (stmt instanceof WithStmt) {
+            WithStmt s = (WithStmt) stmt;
+            for (Expr m : s.managers) if (exprContainsYield(m)) return true;
+            return containsYield(s.body);
+        }
+        if (stmt instanceof AsyncWithStmt) {
+            AsyncWithStmt s = (AsyncWithStmt) stmt;
+            for (Expr m : s.managers) if (exprContainsYield(m)) return true;
+            return containsYield(s.body);
+        }
+        if (stmt instanceof ReturnStmt) {
+            Expr e = ((ReturnStmt) stmt).expr;
+            return e != null && exprContainsYield(e);
+        }
+        if (stmt instanceof RaiseStmt) {
+            Expr e = ((RaiseStmt) stmt).expr;
+            return e != null && exprContainsYield(e);
+        }
+        if (stmt instanceof AssertStmt) {
+            AssertStmt s = (AssertStmt) stmt;
+            return exprContainsYield(s.condition)
+                    || (s.message != null && exprContainsYield(s.message));
+        }
+        if (stmt instanceof MatchStmt) {
+            MatchStmt s = (MatchStmt) stmt;
+            if (exprContainsYield(s.subject)) return true;
+            for (MatchStmt.Case c : s.cases) {
+                if (c.guard != null && exprContainsYield(c.guard)) return true;
+                if (containsYield(c.body)) return true;
+            }
+            return false;
+        }
+        if (stmt instanceof BlockStmt) return containsYield(((BlockStmt) stmt).stmts);
+        return false;
+    }
+
+    private static boolean exprContainsYield(Expr expr) {
+        if (expr == null || expr instanceof Lambda) return false;
+        if (expr instanceof YieldExpr) return true;
+        if (expr instanceof Binary) {
+            Binary b = (Binary) expr;
+            return exprContainsYield(b.left) || exprContainsYield(b.right);
+        }
+        if (expr instanceof Unary) return exprContainsYield(((Unary) expr).inner);
+        if (expr instanceof AwaitExpr) return exprContainsYield(((AwaitExpr) expr).inner);
+        if (expr instanceof NamedExpr) return exprContainsYield(((NamedExpr) expr).value);
+        if (expr instanceof Ternary) {
+            Ternary t = (Ternary) expr;
+            return exprContainsYield(t.value) || exprContainsYield(t.condition)
+                    || exprContainsYield(t.alternative);
+        }
+        if (expr instanceof ChainedComparison) {
+            for (Expr e : ((ChainedComparison) expr).operands) {
+                if (exprContainsYield(e)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Call) {
+            Call c = (Call) expr;
+            if (exprContainsYield(c.callee)) return true;
+            for (CallArg arg : c.args) {
+                if (exprContainsYield(arg.expr)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Attr) return exprContainsYield(((Attr) expr).obj);
+        if (expr instanceof Index) {
+            Index i = (Index) expr;
+            return exprContainsYield(i.obj) || exprContainsYield(i.key);
+        }
+        if (expr instanceof Slice) {
+            Slice sl = (Slice) expr;
+            return exprContainsYield(sl.obj) || exprContainsYield(sl.start)
+                    || exprContainsYield(sl.stop) || exprContainsYield(sl.step);
+        }
+        if (expr instanceof ListDisplay) {
+            for (DisplayElement e : ((ListDisplay) expr).elements) {
+                if (exprContainsYield(e.expr)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof SetDisplay) {
+            for (DisplayElement e : ((SetDisplay) expr).elements) {
+                if (exprContainsYield(e.expr)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof DictDisplay) {
+            for (Expr[] pair : ((DictDisplay) expr).pairs) {
+                if (exprContainsYield(pair[0]) || exprContainsYield(pair[1])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (expr instanceof Comprehension) {
+            Comprehension c = (Comprehension) expr;
+            if (exprContainsYield(c.keyExpr) || exprContainsYield(c.valueExpr)) {
+                return true;
+            }
+            for (CompClause clause : c.clauses) {
+                if (exprContainsYield(clause.iterable)) return true;
+                for (Expr cond : clause.conditions) {
+                    if (exprContainsYield(cond)) return true;
+                }
+            }
+            return false;
+        }
+        if (expr instanceof FString) {
+            for (Object part : ((FString) expr).parts) {
+                if (part instanceof Object[]
+                        && exprContainsYield((Expr) ((Object[]) part)[0])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (expr instanceof StarredExpr) {
+            return exprContainsYield(((StarredExpr) expr).inner);
+        }
+        return false;
+    }
+
+    private static boolean isAbstractAttr(Object attr) {
+        if (attr instanceof PyFunction) return ((PyFunction) attr).isAbstract;
+        if (attr instanceof PyStaticMethod) {
+            return ((PyStaticMethod) attr).fn.isAbstract;
+        }
+        if (attr instanceof PyClassMethod) {
+            return ((PyClassMethod) attr).fn.isAbstract;
+        }
+        if (attr instanceof PyProperty) {
+            PyProperty p = (PyProperty) attr;
+            return p.getter != null && p.getter.isAbstract;
+        }
+        return false;
+    }
+
+    /** Enum member creation + abstract-method bookkeeping after class body. */
+    private static void finishClassCreation(Interp interp, PyClass klass,
+                                            int line) {
+        // abstract methods: inherited minus concrete overrides, plus own
+        Set<String> abstractMethods = new LinkedHashSet<String>();
+        boolean abcRelated = "ABC".equals(klass.nativeId);
+        if (klass.base instanceof PyClass) {
+            PyClass base = (PyClass) klass.base;
+            if (base.abstractMethods != null) {
+                abstractMethods.addAll(base.abstractMethods);
+                abcRelated = true;
+            }
+            if ("ABC".equals(base.nativeId)) abcRelated = true;
+        }
+        for (Map.Entry<String, Object> e : klass.attrs.entrySet()) {
+            if (isAbstractAttr(e.getValue())) {
+                abstractMethods.add(e.getKey());
+                abcRelated = true;
+            } else {
+                abstractMethods.remove(e.getKey());
+            }
+        }
+        if (abcRelated) klass.abstractMethods = abstractMethods;
+
+        // enum members
+        if (klass.base instanceof PyClass
+                && ((PyClass) klass.base).isEnumClass) {
+            PyClass base = (PyClass) klass.base;
+            klass.isEnumClass = true;
+            klass.isIntEnum = base.isIntEnum;
+            klass.isStrEnum = base.isStrEnum;
+            if (base.enumMembers != null && !base.enumMembers.isEmpty()) {
+                throw new MiniError(line, "TypeError",
+                        "لا يمكن الوراثة من enum له أعضاء");
+            }
+            Map<String, PyInstance> members =
+                    new LinkedHashMap<String, PyInstance>();
+            long nextAuto = 1;
+            for (Map.Entry<String, Object> e
+                    : new ArrayList<Map.Entry<String, Object>>(
+                            klass.attrs.entrySet())) {
+                String name = e.getKey();
+                Object value = e.getValue();
+                if (name.startsWith("_")) continue;
+                if (value instanceof PyFunction
+                        || value instanceof PyStaticMethod
+                        || value instanceof PyClassMethod
+                        || value instanceof PyProperty
+                        || value instanceof PyClass) {
+                    continue;
+                }
+                if (value instanceof PyEnumAuto) {
+                    if (klass.isStrEnum) {
+                        value = name.toLowerCase(Locale.ROOT);
+                    } else {
+                        value = nextAuto;
+                    }
+                }
+                if (value instanceof Long) {
+                    nextAuto = (Long) value + 1;
+                }
+                if (klass.isIntEnum && !(value instanceof Long)
+                        && !(value instanceof Boolean)) {
+                    throw new MiniError(line, "TypeError",
+                            "قيم IntEnum يجب أن تكون أعدادًا صحيحة");
+                }
+                if (klass.isStrEnum && !(value instanceof String)) {
+                    throw new MiniError(line, "TypeError",
+                            "قيم StrEnum يجب أن تكون نصوصًا");
+                }
+                PyInstance member = null;
+                for (PyInstance existing : members.values()) {
+                    if (valuesEqual(interp, existing.fields.get("value"),
+                            value, line)) {
+                        member = existing; // alias
+                        break;
+                    }
+                }
+                if (member == null) {
+                    member = new PyInstance(klass);
+                    member.fields.put("name", name);
+                    member.fields.put("value", value);
+                    member.fields.put("_name_", name);
+                    member.fields.put("_value_", value);
+                }
+                members.put(name, member);
+                klass.attrs.put(name, member);
+            }
+            klass.enumMembers = members;
+        }
+    }
+
+    // ------------------------------------------------------------- dataclass
+
+    private static boolean annotationIs(Object ann, String origin) {
+        if (ann instanceof PyTypingAlias) {
+            return origin.equals(((PyTypingAlias) ann).origin);
+        }
+        if (ann instanceof String) {
+            String text = ((String) ann).trim();
+            return text.equals(origin) || text.startsWith(origin + "[")
+                    || text.startsWith("typing." + origin);
+        }
+        return false;
+    }
+
+    private static Object applyDataclass(Interp interp, PyClass klass,
+                                         Map<String, Object> options,
+                                         int line) {
+        List<DataclassField> fields = new ArrayList<DataclassField>();
+        Map<String, Integer> positions = new HashMap<String, Integer>();
+        if (klass.base instanceof PyClass
+                && ((PyClass) klass.base).dataclassFields != null) {
+            for (DataclassField f : ((PyClass) klass.base).dataclassFields) {
+                positions.put(f.name, fields.size());
+                fields.add(f.copy());
+            }
+        }
+        boolean kwOnlyMode = false;
+        for (Map.Entry<String, Object> e : klass.annotations.entrySet()) {
+            String name = e.getKey();
+            Object ann = e.getValue();
+            if (klass.attrs.get(name) == DATACLASS_KW_ONLY
+                    || ann == DATACLASS_KW_ONLY) {
+                kwOnlyMode = true;
+                continue;
+            }
+            if (annotationIs(ann, "ClassVar")) continue;
+            DataclassField field = new DataclassField(name);
+            field.type = ann;
+            field.initVar = annotationIs(ann, "InitVar");
+            field.kwOnly = kwOnlyMode;
+            Object classValue = klass.attrs.get(name);
+            boolean hasClassValue = klass.attrs.containsKey(name);
+            if (classValue instanceof PyFieldSpec) {
+                PyFieldSpec spec = (PyFieldSpec) classValue;
+                field.hasDefault = spec.hasDefault;
+                field.defaultValue = spec.defaultValue;
+                field.defaultFactory = spec.defaultFactory;
+                field.init = spec.init;
+                field.repr = spec.repr;
+                field.compare = spec.compare;
+                if (spec.kwOnly) field.kwOnly = true;
+                if (spec.hasDefault) {
+                    klass.attrs.put(name, spec.defaultValue);
+                } else {
+                    klass.attrs.remove(name);
+                }
+            } else if (hasClassValue) {
+                if (classValue instanceof PyList
+                        || classValue instanceof PyDict
+                        || classValue instanceof PySet) {
+                    throw new MiniError(line, "ValueError",
+                            "القيمة الافتراضية القابلة للتعديل للحقل «"
+                                    + name + "» غير مسموحة؛ "
+                                    + "استخدم field(default_factory=...)");
+                }
+                field.hasDefault = true;
+                field.defaultValue = classValue;
+            }
+            if (positions.containsKey(name)) {
+                fields.set(positions.get(name), field);
+            } else {
+                positions.put(name, fields.size());
+                fields.add(field);
+            }
+        }
+        boolean seenDefault = false;
+        for (DataclassField f : fields) {
+            if (!f.init || f.kwOnly) continue;
+            if (f.hasDefault || f.defaultFactory != null) {
+                seenDefault = true;
+            } else if (seenDefault) {
+                throw new MiniError(line, "TypeError",
+                        "حقل بلا قيمة افتراضية «" + f.name
+                                + "» يأتي بعد حقل له قيمة افتراضية");
+            }
+        }
+        klass.dataclassFields = fields;
+        klass.dataclassEq = boolOption(options, "eq", true, interp, line);
+        klass.dataclassOrder = boolOption(options, "order", false, interp, line);
+        klass.dataclassFrozen = boolOption(options, "frozen", false, interp, line);
+        klass.dataclassRepr = boolOption(options, "repr", true, interp, line);
+        klass.dataclassInit = boolOption(options, "init", true, interp, line);
+        klass.dataclassUnsafeHash = boolOption(options, "unsafe_hash", false,
+                interp, line);
+        if (klass.dataclassOrder && !klass.dataclassEq) {
+            throw new MiniError(line, "ValueError",
+                    "order=True يحتاج eq=True في dataclass");
+        }
+        return klass;
+    }
+
+    private static boolean boolOption(Map<String, Object> options, String key,
+                                      boolean fallback, Interp interp,
+                                      int line) {
+        if (!options.containsKey(key)) return fallback;
+        return truthy(interp, options.get(key), line);
+    }
+
+    private static Object instantiateDataclass(Interp interp, PyClass klass,
+                                               List<Object> args,
+                                               Map<String, Object> kwargs,
+                                               int line) {
+        PyInstance inst = new PyInstance(klass);
+        Map<String, Object> remaining =
+                new LinkedHashMap<String, Object>(kwargs);
+        List<Object> initVarValues = new ArrayList<Object>();
+        int posIdx = 0;
+        for (DataclassField f : klass.dataclassFields) {
+            Object value;
+            boolean provided = false;
+            if (f.init && !f.kwOnly && posIdx < args.size()) {
+                if (remaining.containsKey(f.name)) {
+                    throw new MiniError(line, "TypeError",
+                            "الوسيط «" + f.name + "» وصل مرتين");
+                }
+                value = args.get(posIdx++);
+                provided = true;
+            } else if (f.init && remaining.containsKey(f.name)) {
+                value = remaining.remove(f.name);
+                provided = true;
+            } else if (f.defaultFactory != null) {
+                value = callValue(interp, f.defaultFactory, noArgs(),
+                        noKwargs(), line);
+                provided = true;
+            } else if (f.hasDefault) {
+                value = f.defaultValue;
+                provided = true;
+            } else if (f.init) {
+                throw new MiniError(line, "TypeError",
+                        "ينقص وسيط «" + f.name + "» عند إنشاء " + klass.name);
+            } else {
+                continue;
+            }
+            if (f.initVar) {
+                initVarValues.add(value);
+            } else if (provided) {
+                inst.fields.put(f.name, value);
+            }
+        }
+        if (posIdx < args.size()) {
+            throw new MiniError(line, "TypeError",
+                    klass.name + " تأخذ وسائط موضعية أقل، وصلها "
+                            + args.size());
+        }
+        if (!remaining.isEmpty()) {
+            throw new MiniError(line, "TypeError",
+                    klass.name + " لا تعرف الوسيط المسمى «"
+                            + remaining.keySet().iterator().next() + "»");
+        }
+        if (klass.hasAttr("__post_init__")) {
+            callMethod(interp, inst, "__post_init__", initVarValues,
+                    noKwargs(), line);
+        }
+        return inst;
+    }
+
+    private static Object instantiateNamedTuple(Interp interp, PyClass klass,
+                                                List<Object> args,
+                                                Map<String, Object> kwargs,
+                                                int line) {
+        PyInstance inst = new PyInstance(klass);
+        Map<String, Object> remaining =
+                new LinkedHashMap<String, Object>(kwargs);
+        int posIdx = 0;
+        for (String f : klass.namedTupleFields) {
+            Object value;
+            if (posIdx < args.size()) {
+                if (remaining.containsKey(f)) {
+                    throw new MiniError(line, "TypeError",
+                            "الوسيط «" + f + "» وصل مرتين");
+                }
+                value = args.get(posIdx++);
+            } else if (remaining.containsKey(f)) {
+                value = remaining.remove(f);
+            } else if (klass.namedTupleDefaults != null
+                    && klass.namedTupleDefaults.containsKey(f)) {
+                value = klass.namedTupleDefaults.get(f);
+            } else {
+                throw new MiniError(line, "TypeError",
+                        "ينقص وسيط «" + f + "» عند إنشاء " + klass.name);
+            }
+            inst.fields.put(f, value);
+        }
+        if (posIdx < args.size()) {
+            throw new MiniError(line, "TypeError",
+                    klass.name + " تأخذ " + klass.namedTupleFields.size()
+                            + " وسيطًا كحد أقصى");
+        }
+        if (!remaining.isEmpty()) {
+            throw new MiniError(line, "TypeError",
+                    klass.name + " لا تعرف الوسيط المسمى «"
+                            + remaining.keySet().iterator().next() + "»");
+        }
+        return inst;
+    }
+
+    private static Object dataclassAsDict(Interp interp, Object v, int line,
+                                          int depth) {
+        if (depth > 64) throw limitError(line, "تجاوز حد عمق asdict");
+        if (v instanceof PyInstance
+                && ((PyInstance) v).klass.dataclassFields != null) {
+            PyInstance inst = (PyInstance) v;
+            PyDict dict = new PyDict();
+            for (DataclassField f : inst.klass.dataclassFields) {
+                if (f.initVar) continue;
+                dict.put(f.name, dataclassAsDict(interp,
+                        inst.fields.get(f.name), line, depth + 1), line);
+            }
+            return dict;
+        }
+        if (v instanceof PyDict) {
+            PyDict src = (PyDict) v;
+            PyDict dict = new PyDict();
+            for (int i = 0; i < src.size(); i++) {
+                dict.put(dataclassAsDict(interp, src.keys.get(i), line,
+                        depth + 1),
+                        dataclassAsDict(interp, src.values.get(i), line,
+                                depth + 1), line);
+            }
+            return dict;
+        }
+        if (v instanceof PyList) {
+            PyList out = new PyList();
+            for (Object item : ((PyList) v).items) {
+                out.items.add(dataclassAsDict(interp, item, line, depth + 1));
+            }
+            return out;
+        }
+        if (v instanceof PyTuple) {
+            List<Object> out = new ArrayList<Object>();
+            for (Object item : ((PyTuple) v).items) {
+                out.add(dataclassAsDict(interp, item, line, depth + 1));
+            }
+            return new PyTuple(out);
+        }
+        return deepCopyValue(interp, v, line, true,
+                new IdentityHashMap<Object, Object>(), 0);
+    }
+
+    // ---------------------------------------------------------------- typing
+
+    private static boolean typingIsInstance(Interp interp, Object v,
+                                           PyTypingAlias alias, int line) {
+        String origin = alias.origin;
+        if ("Any".equals(origin) || "object".equals(origin)) return true;
+        if ("Union".equals(origin) || "Optional".equals(origin)) {
+            for (Object arg : alias.args) {
+                if (arg == null) {
+                    if (v == null) return true;
+                } else if (isInstance(interp, v, arg, line)) {
+                    return true;
+                }
+            }
+            return alias.args.isEmpty();
+        }
+        if ("Literal".equals(origin)) {
+            for (Object arg : alias.args) {
+                if (valuesEqual(interp, v, arg, line)) return true;
+            }
+            return false;
+        }
+        if ("Annotated".equals(origin) || "Final".equals(origin)
+                || "ClassVar".equals(origin)) {
+            return alias.args.isEmpty()
+                    || isInstance(interp, v, alias.args.get(0), line);
+        }
+        if ("Callable".equals(origin)) {
+            return v instanceof PyFunction || v instanceof BuiltinFn
+                    || v instanceof BoundMethod || v instanceof PyClass
+                    || (v instanceof PyInstance
+                            && ((PyInstance) v).klass.hasAttr("__call__"));
+        }
+        if ("Iterable".equals(origin) || "Iterator".equals(origin)
+                || "Sequence".equals(origin) || "Collection".equals(origin)) {
+            return v instanceof PyList || v instanceof PyTuple
+                    || v instanceof PyDict || v instanceof PySet
+                    || v instanceof String || v instanceof PyRange
+                    || v instanceof IteratorValue || v instanceof PyGenerator
+                    || (v instanceof PyInstance
+                            && ((PyInstance) v).klass.hasAttr("__iter__"));
+        }
+        if ("Mapping".equals(origin) || "MutableMapping".equals(origin)) {
+            return v instanceof PyDict;
+        }
+        if ("Task".equals(origin)) return v instanceof PyTask;
+        if ("Coroutine".equals(origin) || "Awaitable".equals(origin)) {
+            return v instanceof PyCoroutine || v instanceof PyTask
+                    || v instanceof PyAwaitable;
+        }
+        if ("AsyncIterable".equals(origin) || "AsyncIterator".equals(origin)) {
+            return v instanceof PyGenerator
+                    && ((PyGenerator) v).asyncGen;
+        }
+        if ("Generator".equals(origin)) {
+            return v instanceof PyGenerator
+                    && !((PyGenerator) v).asyncGen;
+        }
+        String typeName = null;
+        if ("List".equals(origin)) typeName = "list";
+        else if ("Dict".equals(origin)) typeName = "dict";
+        else if ("Set".equals(origin) || "FrozenSet".equals(origin)) {
+            typeName = "set";
+        } else if ("Tuple".equals(origin)) typeName = "tuple";
+        else if ("Type".equals(origin) || "type".equals(origin)) {
+            typeName = "type";
+        } else if (TYPES.containsKey(origin)) typeName = origin;
+        if (typeName != null) {
+            if (!isInstance(interp, v, TYPES.get(typeName), line)) {
+                return false;
+            }
+            if ("Tuple".equals(origin) && alias.args.size() > 1
+                    && v instanceof PyTuple) {
+                List<Object> items = ((PyTuple) v).items;
+                if (items.size() != alias.args.size()) return false;
+                for (int i = 0; i < items.size(); i++) {
+                    if (!isInstance(interp, items.get(i),
+                            alias.args.get(i), line)) return false;
+                }
+            }
+            return true;
+        }
+        if ("Protocol".equals(origin) || "Generic".equals(origin)) {
+            return true;
+        }
+        throw new MiniError(line, "TypeError",
+                "isinstance مع typing." + origin + " غير مدعومة هنا");
+    }
+
+    private static Object callTypingAlias(Interp interp, PyTypingAlias alias,
+                                          List<Object> args,
+                                          Map<String, Object> kwargs,
+                                          int line) {
+        String origin = alias.origin;
+        if ("List".equals(origin)) {
+            return callBuiltin(interp, new BuiltinFn("list", "list", null),
+                    args, kwargs, line);
+        }
+        if ("Dict".equals(origin)) {
+            return callBuiltin(interp, new BuiltinFn("dict", "dict", null),
+                    args, kwargs, line);
+        }
+        if ("Set".equals(origin) || "FrozenSet".equals(origin)) {
+            return callBuiltin(interp, new BuiltinFn("set", "set", null),
+                    args, kwargs, line);
+        }
+        if ("Tuple".equals(origin)) {
+            return callBuiltin(interp, new BuiltinFn("tuple", "tuple", null),
+                    args, kwargs, line);
+        }
+        if ("Annotated".equals(origin) && !alias.args.isEmpty()) {
+            return callValue(interp, alias.args.get(0), args, kwargs, line);
+        }
+        if ("TypedDict".equals(origin)) {
+            needArgsRange("TypedDict", args, 1, 2, line);
+            String name = stringArg(args.get(0), line, "اسم TypedDict");
+            PyClass klass = new PyClass(name,
+                    new LinkedHashMap<String, Object>(), null);
+            klass.isTypedDict = true;
+            if (args.size() == 2 && args.get(1) instanceof PyDict) {
+                PyDict fields = (PyDict) args.get(1);
+                for (int i = 0; i < fields.size(); i++) {
+                    klass.annotations.put(
+                            stringArg(fields.keys.get(i), line, "اسم الحقل"),
+                            fields.values.get(i));
+                }
+            }
+            for (Map.Entry<String, Object> e : kwargs.entrySet()) {
+                klass.annotations.put(e.getKey(), e.getValue());
+            }
+            return klass;
+        }
+        if ("NamedTuple".equals(origin)) {
+            needArgsRange("NamedTuple", args, 1, 2, line);
+            String name = stringArg(args.get(0), line, "اسم NamedTuple");
+            PyClass klass = new PyClass(name,
+                    new LinkedHashMap<String, Object>(), null);
+            klass.namedTupleFields = new ArrayList<String>();
+            klass.namedTupleDefaults = new LinkedHashMap<String, Object>();
+            if (args.size() == 2) {
+                for (Object item : materialize(interp, args.get(1), line)) {
+                    if (item instanceof String) {
+                        klass.namedTupleFields.add((String) item);
+                    } else {
+                        List<Object> pair = materialize(interp, item, line);
+                        String fieldName = stringArg(pair.get(0), line,
+                                "اسم الحقل");
+                        klass.namedTupleFields.add(fieldName);
+                        if (pair.size() > 1) {
+                            klass.annotations.put(fieldName, pair.get(1));
+                        }
+                    }
+                }
+            }
+            for (Map.Entry<String, Object> e : kwargs.entrySet()) {
+                klass.namedTupleFields.add(e.getKey());
+                klass.annotations.put(e.getKey(), e.getValue());
+            }
+            return klass;
+        }
+        throw new MiniError(line, "TypeError",
+                "typing." + origin + " غير قابلة للاستدعاء هنا");
+    }
+
+
+    // ------------------------------------------------- attributes of new values
+
+    private static Object extraGetAttr(Interp interp, Object obj, String name,
+                                       int line) {
+        if (obj instanceof PyProperty) {
+            PyProperty prop = (PyProperty) obj;
+            if ("getter".equals(name) || "setter".equals(name)
+                    || "deleter".equals(name)) {
+                return new BuiltinFn("property-" + name, name, prop);
+            }
+            if ("fget".equals(name)) return prop.getter;
+            if ("fset".equals(name)) return prop.setter;
+            if ("fdel".equals(name)) return prop.deleter;
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyGenerator) {
+            PyGenerator gen = (PyGenerator) obj;
+            if (gen.asyncGen) {
+                if (nameIn(name, "__aiter__", "__anext__", "asend", "athrow",
+                        "aclose")) {
+                    return new BuiltinFn("gen:" + name, name, gen);
+                }
+            } else if (nameIn(name, "__iter__", "__next__", "send", "throw",
+                    "close")) {
+                return new BuiltinFn("gen:" + name, name, gen);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyCoroutine) {
+            if (nameIn(name, "send", "throw", "close")) {
+                return new BuiltinFn("coro:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyTask) {
+            if (nameIn(name, "result", "done", "cancelled", "cancel",
+                    "exception", "get_name", "set_name",
+                    "add_done_callback", "remove_done_callback")) {
+                return new BuiltinFn("task:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyTypingAlias) {
+            PyTypingAlias alias = (PyTypingAlias) obj;
+            if ("__origin__".equals(name)) {
+                return typingOrigin(alias);
+            }
+            if ("__args__".equals(name)) {
+                return new PyTuple(new ArrayList<Object>(alias.args));
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof DataclassField) {
+            DataclassField f = (DataclassField) obj;
+            if ("name".equals(name)) return f.name;
+            if ("type".equals(name)) return f.type;
+            if ("default".equals(name)) {
+                return f.hasDefault ? f.defaultValue : DATACLASS_MISSING;
+            }
+            if ("default_factory".equals(name)) {
+                return f.defaultFactory == null
+                        ? DATACLASS_MISSING : f.defaultFactory;
+            }
+            if ("init".equals(name)) return f.init;
+            if ("repr".equals(name)) return f.repr;
+            if ("compare".equals(name)) return f.compare;
+            if ("kw_only".equals(name)) return f.kwOnly;
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyExitStack) {
+            if (nameIn(name, "enter_context", "push", "callback", "close",
+                    "__enter__", "__exit__", "enter_async_context",
+                    "push_async_callback", "push_async_exit", "aclose",
+                    "__aenter__", "__aexit__")) {
+                return new BuiltinFn("exitstack:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyGenContextManager) {
+            if (nameIn(name, "__enter__", "__exit__", "__aenter__",
+                    "__aexit__")) {
+                return new BuiltinFn("genctx:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyStdStream) {
+            PyStdStream stream = (PyStdStream) obj;
+            if ("closed".equals(name)) return false;
+            if ("name".equals(name)) return "<" + stream.kind + ">";
+            if ("mode".equals(name)) {
+                return "stdin".equals(stream.kind) ? "r" : "w";
+            }
+            if ("encoding".equals(name)) return "utf-8";
+            if (nameIn(name, "write", "writelines", "flush", "read",
+                    "readline", "readlines", "isatty", "close")) {
+                return new BuiltinFn("stream:" + name, name, stream);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyDirEntry) {
+            PyDirEntry entry = (PyDirEntry) obj;
+            if ("name".equals(name)) return entry.name;
+            if ("path".equals(name)) return entry.path;
+            if (nameIn(name, "is_dir", "is_file", "is_symlink", "stat")) {
+                return new BuiltinFn("direntry:" + name, name, entry);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyAsyncPrimitive) {
+            if (nameIn(name, "put", "get", "put_nowait", "get_nowait",
+                    "qsize", "empty", "full", "task_done", "join", "wait",
+                    "set", "clear", "is_set", "acquire", "release",
+                    "locked")) {
+                return new BuiltinFn("asyncprim:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyEventLoop) {
+            if (nameIn(name, "run_until_complete", "create_task", "close",
+                    "is_closed", "is_running", "stop")) {
+                return new BuiltinFn("loop:" + name, name, obj);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyInstance
+                && ((PyInstance) obj).klass.namedTupleFields != null) {
+            if (nameIn(name, "_asdict", "_replace")) {
+                return new BuiltinFn("namedtuple:" + name, name, obj);
+            }
+            if ("_fields".equals(name)) {
+                return new PyTuple(new ArrayList<Object>(
+                        ((PyInstance) obj).klass.namedTupleFields));
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PyClass
+                && ((PyClass) obj).namedTupleFields != null) {
+            PyClass klass = (PyClass) obj;
+            if ("_fields".equals(name)) {
+                return new PyTuple(
+                        new ArrayList<Object>(klass.namedTupleFields));
+            }
+            if ("_field_defaults".equals(name)) {
+                PyDict dict = new PyDict();
+                if (klass.namedTupleDefaults != null) {
+                    for (Map.Entry<String, Object> e
+                            : klass.namedTupleDefaults.entrySet()) {
+                        dict.put(e.getKey(), e.getValue(), line);
+                    }
+                }
+                return dict;
+            }
+            if ("_make".equals(name)) {
+                return new BuiltinFn("namedtuple-make", "_make", klass);
+            }
+            return NOT_HANDLED;
+        }
+        if (obj instanceof BuiltinFn) {
+            if ("__name__".equals(name)) return ((BuiltinFn) obj).display;
+            return NOT_HANDLED;
+        }
+        if (obj instanceof PySentinel) {
+            if ("__name__".equals(name)) return ((PySentinel) obj).name;
+            return NOT_HANDLED;
+        }
+        return NOT_HANDLED;
+    }
+
+    private static Object typingOrigin(PyTypingAlias alias) {
+        String origin = alias.origin;
+        if ("List".equals(origin)) return TYPES.get("list");
+        if ("Dict".equals(origin)) return TYPES.get("dict");
+        if ("Set".equals(origin) || "FrozenSet".equals(origin)) {
+            return TYPES.get("set");
+        }
+        if ("Tuple".equals(origin)) return TYPES.get("tuple");
+        if ("Union".equals(origin) || "Optional".equals(origin)) {
+            return new PyTypingAlias("Union", new ArrayList<Object>());
+        }
+        if (alias.args.isEmpty()) return null;
+        return new PyTypingAlias(origin, new ArrayList<Object>());
+    }
+
+    /** Calls for BuiltinFn ids created by extraGetAttr / decorators. */
+    private static Object callExtraBuiltin(Interp interp, BuiltinFn fn,
+                                           List<Object> args,
+                                           Map<String, Object> kwargs,
+                                           int line) {
+        String id = fn.id;
+        if (id.startsWith("property-")) {
+            String which = id.substring("property-".length());
+            PyProperty prop = (PyProperty) fn.receiver;
+            needArgs(which, args, 1, line);
+            noKwargs(which, kwargs, line);
+            if (!(args.get(0) instanceof PyFunction)) {
+                throw new MiniError(line, "TypeError",
+                        "property." + which + " تحتاج دالة");
+            }
+            PyFunction f = (PyFunction) args.get(0);
+            if ("getter".equals(which)) {
+                return new PyProperty(f, prop.setter, prop.deleter);
+            }
+            if ("setter".equals(which)) {
+                return new PyProperty(prop.getter, f, prop.deleter);
+            }
+            return new PyProperty(prop.getter, prop.setter, f);
+        }
+        if (id.startsWith("gen:")) {
+            String name = id.substring(4);
+            PyGenerator gen = (PyGenerator) fn.receiver;
+            noKwargs(name, kwargs, line);
+            if ("__iter__".equals(name) || "__aiter__".equals(name)) {
+                needArgs(name, args, 0, line);
+                return gen;
+            }
+            if ("__next__".equals(name)) {
+                needArgs(name, args, 0, line);
+                return gen.send(null, line);
+            }
+            if ("__anext__".equals(name)) {
+                needArgs(name, args, 0, line);
+                return new PyAwaitable("anext", gen, null, false);
+            }
+            if ("send".equals(name)) {
+                needArgs(name, args, 1, line);
+                return gen.send(args.get(0), line);
+            }
+            if ("asend".equals(name)) {
+                needArgs(name, args, 1, line);
+                return new PyAwaitable("asend", gen, args.get(0), false);
+            }
+            if ("throw".equals(name)) {
+                needArgsRange(name, args, 1, 3, line);
+                return gen.throwInto(
+                        toMiniError(interp, args.get(0), line), line);
+            }
+            if ("athrow".equals(name)) {
+                needArgsRange(name, args, 1, 3, line);
+                return new PyAwaitable("athrow", gen,
+                        toMiniError(interp, args.get(0), line), false);
+            }
+            if ("close".equals(name)) {
+                needArgs(name, args, 0, line);
+                gen.close(line);
+                return null;
+            }
+            if ("aclose".equals(name)) {
+                needArgs(name, args, 0, line);
+                return new PyAwaitable("aclose", gen, null, false);
+            }
+        }
+        if (id.startsWith("coro:")) {
+            String name = id.substring(5);
+            PyCoroutine coro = (PyCoroutine) fn.receiver;
+            noKwargs(name, kwargs, line);
+            if ("send".equals(name)) {
+                needArgs(name, args, 1, line);
+                if (coro.state == 0 && args.get(0) != null) {
+                    throw new MiniError(line, "TypeError",
+                            "لا يمكن send بقيمة غير None إلى coroutine لم تبدأ");
+                }
+                Object result = executeCoroutine(interp, coro, line);
+                MiniError stop = new MiniError(line, "StopIteration", "");
+                stop.stopValue = result;
+                throw stop;
+            }
+            if ("throw".equals(name)) {
+                needArgsRange(name, args, 1, 3, line);
+                MiniError err = toMiniError(interp, args.get(0), line);
+                if (coro.state == 0) {
+                    coro.state = 2;
+                    coro.error = err;
+                }
+                throw err;
+            }
+            if ("close".equals(name)) {
+                needArgs(name, args, 0, line);
+                if (coro.state == 0) coro.state = 3;
+                return null;
+            }
+        }
+        if (id.startsWith("task:")) {
+            String name = id.substring(5);
+            PyTask task = (PyTask) fn.receiver;
+            if ("done".equals(name)) return task.done;
+            if ("cancelled".equals(name)) return task.cancelled;
+            if ("get_name".equals(name)) return task.name;
+            if ("set_name".equals(name)) {
+                needArgs(name, args, 1, line);
+                task.name = stringArg(args.get(0), line, "اسم المهمة");
+                return null;
+            }
+            if ("result".equals(name)) {
+                if (!task.done) {
+                    throw new MiniError(line, "RuntimeError",
+                            "المهمة لم تنته بعد");
+                }
+                if (task.cancelled) {
+                    throw new MiniError(line, "CancelledError",
+                            "المهمة أُلغيت");
+                }
+                if (task.error != null) throw task.error;
+                return task.result;
+            }
+            if ("exception".equals(name)) {
+                if (!task.done) {
+                    throw new MiniError(line, "RuntimeError",
+                            "المهمة لم تنته بعد");
+                }
+                if (task.cancelled) {
+                    throw new MiniError(line, "CancelledError",
+                            "المهمة أُلغيت");
+                }
+                return task.error instanceof MiniError
+                        ? exceptionObject((MiniError) task.error) : null;
+            }
+            if ("cancel".equals(name)) {
+                if (task.done) return false;
+                task.cancelled = true;
+                task.done = true;
+                task.coro.state = 3;
+                interp.pendingTasks.remove(task);
+                List<Object> callbacks =
+                        new ArrayList<Object>(task.callbacks);
+                task.callbacks.clear();
+                for (Object cb : callbacks) {
+                    callValue(interp, cb, singleArg(task), noKwargs(), line);
+                }
+                return true;
+            }
+            if ("add_done_callback".equals(name)) {
+                needArgs(name, args, 1, line);
+                if (task.done) {
+                    callValue(interp, args.get(0), singleArg(task),
+                            noKwargs(), line);
+                } else {
+                    task.callbacks.add(args.get(0));
+                }
+                return null;
+            }
+            if ("remove_done_callback".equals(name)) {
+                needArgs(name, args, 1, line);
+                int removed = 0;
+                while (task.callbacks.remove(args.get(0))) removed++;
+                return (long) removed;
+            }
+        }
+        if (id.startsWith("exitstack:")) {
+            return exitStackCall(interp, (PyExitStack) fn.receiver,
+                    id.substring("exitstack:".length()), args, kwargs, line);
+        }
+        if (id.startsWith("genctx:")) {
+            String name = id.substring(7);
+            PyGenContextManager cm = (PyGenContextManager) fn.receiver;
+            if ("__enter__".equals(name)) {
+                needArgs(name, args, 0, line);
+                return asyncEnter(interp, cm, line);
+            }
+            if ("__exit__".equals(name)) {
+                needArgs(name, args, 3, line);
+                return asyncExit(interp, cm, args.get(0), args.get(1), line);
+            }
+            if ("__aenter__".equals(name)) {
+                needArgs(name, args, 0, line);
+                return new PyAwaitable("aenter", cm, null, false);
+            }
+            if ("__aexit__".equals(name)) {
+                needArgs(name, args, 3, line);
+                return new PyAwaitable("aexit", cm,
+                        new Object[]{args.get(0), args.get(1)}, false);
+            }
+        }
+        if (id.startsWith("stream:")) {
+            String name = id.substring(7);
+            PyStdStream stream = (PyStdStream) fn.receiver;
+            if ("write".equals(name)) {
+                needArgs(name, args, 1, line);
+                String text = stringArg(args.get(0), line, "النص");
+                if ("stdin".equals(stream.kind)) {
+                    throw new MiniError(line, "OSError",
+                            "لا يمكن الكتابة إلى stdin");
+                }
+                interp.write(text, line);
+                return (long) text.length();
+            }
+            if ("writelines".equals(name)) {
+                needArgs(name, args, 1, line);
+                for (Object item : materialize(interp, args.get(0), line)) {
+                    interp.write(stringArg(item, line, "السطر"), line);
+                }
+                return null;
+            }
+            if ("flush".equals(name) || "close".equals(name)) return null;
+            if ("isatty".equals(name)) return false;
+            if ("read".equals(name) || "readline".equals(name)
+                    || "readlines".equals(name)) {
+                if (!"stdin".equals(stream.kind)) {
+                    throw new MiniError(line, "OSError",
+                            "لا يمكن القراءة من " + stream.kind);
+                }
+                if ("readlines".equals(name)) {
+                    PyList out = new PyList();
+                    while (interp.inputIdx < interp.inputs.size()) {
+                        out.items.add(
+                                interp.inputs.get(interp.inputIdx++) + "\n");
+                    }
+                    return out;
+                }
+                if (interp.inputIdx >= interp.inputs.size()) return "";
+                String value = interp.inputs.get(interp.inputIdx++);
+                return "readline".equals(name) ? value + "\n" : value;
+            }
+        }
+        if (id.startsWith("direntry:")) {
+            String name = id.substring(9);
+            PyDirEntry entry = (PyDirEntry) fn.receiver;
+            if ("is_dir".equals(name)) return entry.directory;
+            if ("is_file".equals(name)) return !entry.directory;
+            if ("is_symlink".equals(name)) return false;
+            if ("stat".equals(name)) {
+                return virtualStat(interp, entry.path, line);
+            }
+        }
+        if (id.startsWith("asyncprim:")) {
+            return asyncPrimitiveCall(interp,
+                    (PyAsyncPrimitive) fn.receiver,
+                    id.substring("asyncprim:".length()), args, kwargs, line);
+        }
+        if (id.startsWith("loop:")) {
+            String name = id.substring(5);
+            PyEventLoop loop = (PyEventLoop) fn.receiver;
+            if ("is_closed".equals(name)) return loop.closed;
+            if ("is_running".equals(name)) return interp.inAsyncioRun;
+            if ("close".equals(name)) {
+                loop.closed = true;
+                return null;
+            }
+            if ("stop".equals(name)) return null;
+            if ("create_task".equals(name)) {
+                needArgs(name, args, 1, line);
+                return makeTask(interp, args.get(0), kwargs, line);
+            }
+            if ("run_until_complete".equals(name)) {
+                needArgs(name, args, 1, line);
+                if (loop.closed) {
+                    throw new MiniError(line, "RuntimeError",
+                            "حلقة الأحداث مغلقة");
+                }
+                return asyncioRun(interp, args.get(0), line);
+            }
+        }
+        if (id.startsWith("namedtuple:")) {
+            String name = id.substring("namedtuple:".length());
+            PyInstance inst = (PyInstance) fn.receiver;
+            if ("_asdict".equals(name)) {
+                PyDict dict = new PyDict();
+                for (String f : inst.klass.namedTupleFields) {
+                    dict.put(f, inst.fields.get(f), line);
+                }
+                return dict;
+            }
+            if ("_replace".equals(name)) {
+                PyInstance copy = new PyInstance(inst.klass);
+                copy.fields.putAll(inst.fields);
+                for (Map.Entry<String, Object> e : kwargs.entrySet()) {
+                    if (!inst.klass.namedTupleFields.contains(e.getKey())) {
+                        throw new MiniError(line, "ValueError",
+                                "لا حقل باسم «" + e.getKey() + "»");
+                    }
+                    copy.fields.put(e.getKey(), e.getValue());
+                }
+                return copy;
+            }
+        }
+        if ("namedtuple-make".equals(id)) {
+            needArgs("_make", args, 1, line);
+            List<Object> items = materialize(interp, args.get(0), line);
+            return instantiateNamedTuple(interp, (PyClass) fn.receiver,
+                    items, noKwargs(), line);
+        }
+        if ("dataclass-decorator".equals(id)) {
+            needArgs("dataclass", args, 1, line);
+            noKwargs("dataclass", kwargs, line);
+            if (!(args.get(0) instanceof PyClass)) {
+                throw new MiniError(line, "TypeError",
+                        "@dataclass تُستخدم على فئة");
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> options =
+                    (Map<String, Object>) fn.receiver;
+            return applyDataclass(interp, (PyClass) args.get(0), options,
+                    line);
+        }
+        if ("contextmanager-decorator".equals(id)) {
+            needArgs("contextmanager", args, 1, line);
+            noKwargs("contextmanager", kwargs, line);
+            final Object func = args.get(0);
+            final boolean async = Boolean.TRUE.equals(fn.receiver);
+            return new BuiltinFn("contextmanager-factory",
+                    "contextmanager", new Object[]{func, async});
+        }
+        if ("contextmanager-factory".equals(id)) {
+            Object[] parts = (Object[]) fn.receiver;
+            Object result = callValue(interp, parts[0], args, kwargs, line);
+            if (!(result instanceof PyGenerator)) {
+                throw new MiniError(line, "TypeError",
+                        "دالة contextmanager يجب أن تكون مولدة فيها yield");
+            }
+            return new PyGenContextManager((PyGenerator) result,
+                    Boolean.TRUE.equals(parts[1]));
+        }
+        return NOT_HANDLED;
+    }
+
+    private static Object exitStackCall(Interp interp, PyExitStack stack,
+                                        String name, List<Object> args,
+                                        Map<String, Object> kwargs,
+                                        int line) {
+        if ("__enter__".equals(name) || "__aenter__".equals(name)) {
+            if ("__aenter__".equals(name)) {
+                return new PyAwaitable("aenter-stack", stack, null, false);
+            }
+            return stack;
+        }
+        if ("enter_async_context".equals(name)) {
+            needArgs(name, args, 1, line);
+            return new PyAwaitable("enter-async-context", stack,
+                    args.get(0), false);
+        }
+        if ("enter_context".equals(name)) {
+            needArgs(name, args, 1, line);
+            Object manager = args.get(0);
+            Object entered = callValue(interp,
+                    getAttr(interp, manager, "__enter__", line),
+                    noArgs(), noKwargs(), line);
+            stack.entries.add(new Object[]{"sync", manager});
+            return entered;
+        }
+        if ("push".equals(name)) {
+            needArgs(name, args, 1, line);
+            stack.entries.add(new Object[]{"sync", args.get(0)});
+            return args.get(0);
+        }
+        if ("push_async_exit".equals(name)) {
+            needArgs(name, args, 1, line);
+            stack.entries.add(new Object[]{"async", args.get(0)});
+            return args.get(0);
+        }
+        if ("callback".equals(name) || "push_async_callback".equals(name)) {
+            if (args.isEmpty()) {
+                throw new MiniError(line, "TypeError",
+                        name + " تحتاج دالة");
+            }
+            stack.entries.add(new Object[]{"callback",
+                    new Object[]{args.get(0),
+                            new ArrayList<Object>(
+                                    args.subList(1, args.size())),
+                            new LinkedHashMap<String, Object>(kwargs),
+                            "push_async_callback".equals(name)}});
+            return args.get(0);
+        }
+        if ("close".equals(name) || "__exit__".equals(name)) {
+            Object excType = "__exit__".equals(name) && args.size() == 3
+                    ? args.get(0) : null;
+            Object excValue = "__exit__".equals(name) && args.size() == 3
+                    ? args.get(1) : null;
+            boolean suppress = closeExitStack(interp, stack, excType,
+                    excValue, line);
+            return "__exit__".equals(name) ? suppress : null;
+        }
+        if ("aclose".equals(name) || "__aexit__".equals(name)) {
+            Object excType = "__aexit__".equals(name) && args.size() == 3
+                    ? args.get(0) : null;
+            Object excValue = "__aexit__".equals(name) && args.size() == 3
+                    ? args.get(1) : null;
+            return new PyAwaitable("aclose-stack", stack,
+                    new Object[]{excType, excValue}, false);
+        }
+        throw new MiniError(line, "AttributeError",
+                "ExitStack ليس فيها «" + name + "»");
+    }
+
+    private static boolean closeExitStack(Interp interp, PyExitStack stack,
+                                          Object excType, Object excValue,
+                                          int line) {
+        boolean suppress = false;
+        RuntimeException firstError = null;
+        while (!stack.entries.isEmpty()) {
+            Object[] entry = stack.entries.remove(stack.entries.size() - 1);
+            try {
+                if ("callback".equals(entry[0])) {
+                    Object[] parts = (Object[]) entry[1];
+                    @SuppressWarnings("unchecked")
+                    List<Object> cbArgs = (List<Object>) parts[1];
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> cbKwargs =
+                            (Map<String, Object>) parts[2];
+                    Object r = callValue(interp, parts[0], cbArgs,
+                            cbKwargs, line);
+                    if (Boolean.TRUE.equals(parts[3])) {
+                        awaitValue(interp, r, line);
+                    }
+                } else if ("async".equals(entry[0])) {
+                    if (asyncExit(interp, entry[1], excType, excValue,
+                            line)) {
+                        suppress = true;
+                        excType = null;
+                        excValue = null;
+                    }
+                } else {
+                    Object manager = entry[1];
+                    Object exitFn;
+                    try {
+                        exitFn = getAttr(interp, manager, "__exit__", line);
+                    } catch (MiniError e) {
+                        // push() of a plain callable
+                        callValue(interp, manager, noArgs(), noKwargs(),
+                                line);
+                        continue;
+                    }
+                    List<Object> exitArgs = new ArrayList<Object>();
+                    exitArgs.add(excType);
+                    exitArgs.add(excValue);
+                    exitArgs.add(null);
+                    Object r = callValue(interp, exitFn, exitArgs,
+                            noKwargs(), line);
+                    if (truthy(interp, r, line)) {
+                        suppress = true;
+                        excType = null;
+                        excValue = null;
+                    }
+                }
+            } catch (RuntimeException e) {
+                if (firstError == null) firstError = e;
+            }
+        }
+        stack.closed = true;
+        if (firstError != null) throw firstError;
+        return suppress;
+    }
+
+    private static Object asyncPrimitiveCall(Interp interp,
+                                             PyAsyncPrimitive prim,
+                                             String name,
+                                             List<Object> args,
+                                             Map<String, Object> kwargs,
+                                             int line) {
+        if ("qsize".equals(name)) return (long) prim.items.size();
+        if ("empty".equals(name)) return prim.items.isEmpty();
+        if ("full".equals(name)) {
+            return prim.maxsize > 0 && prim.items.size() >= prim.maxsize;
+        }
+        if ("put_nowait".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (prim.maxsize > 0 && prim.items.size() >= prim.maxsize) {
+                throw new MiniError(line, "RuntimeError",
+                        "asyncio.Queue ممتلئة");
+            }
+            prim.items.add(args.get(0));
+            return null;
+        }
+        if ("get_nowait".equals(name)) {
+            if (prim.items.isEmpty()) {
+                throw new MiniError(line, "RuntimeError",
+                        "asyncio.Queue فارغة");
+            }
+            return prim.items.remove(0);
+        }
+        if ("put".equals(name)) {
+            needArgs(name, args, 1, line);
+            return new PyAwaitable("queue-put", prim, args.get(0), false);
+        }
+        if ("get".equals(name)) {
+            return new PyAwaitable("queue-get", prim, null, false);
+        }
+        if ("task_done".equals(name) || "join".equals(name)) {
+            return "join".equals(name)
+                    ? new PyAwaitable("sleep", 0.0, null, false) : null;
+        }
+        if ("set".equals(name)) {
+            prim.flag = true;
+            return null;
+        }
+        if ("clear".equals(name)) {
+            prim.flag = false;
+            return null;
+        }
+        if ("is_set".equals(name)) return prim.flag;
+        if ("wait".equals(name)) {
+            return new PyAwaitable("event-wait", prim, null, false);
+        }
+        if ("locked".equals(name)) {
+            return "Lock".equals(prim.kind) ? prim.flag : prim.value <= 0;
+        }
+        if ("acquire".equals(name)) {
+            return new PyAwaitable("acquire", prim, null, false);
+        }
+        if ("release".equals(name)) {
+            if ("Lock".equals(prim.kind)) {
+                if (!prim.flag) {
+                    throw new MiniError(line, "RuntimeError",
+                            "تحرير Lock غير مقفل");
+                }
+                prim.flag = false;
+            } else {
+                prim.value++;
+            }
+            return null;
+        }
+        throw new MiniError(line, "AttributeError",
+                "asyncio." + prim.kind + " ليس فيها «" + name + "»");
+    }
+
+    private static PyTask makeTask(Interp interp, Object coroObj,
+                                   Map<String, Object> kwargs, int line) {
+        if (coroObj instanceof PyTask) return (PyTask) coroObj;
+        if (!(coroObj instanceof PyCoroutine)) {
+            throw new MiniError(line, "TypeError",
+                    "create_task تحتاج coroutine من async def");
+        }
+        String name = kwargs.containsKey("name")
+                ? stringArg(kwargs.get("name"), line, "name")
+                : "Task-" + (interp.pendingTasks.size() + 1);
+        PyTask task = new PyTask((PyCoroutine) coroObj, name);
+        interp.pendingTasks.add(task);
+        return task;
+    }
+
+    private static Object asyncioRun(Interp interp, Object coroObj,
+                                     int line) {
+        if (interp.inAsyncioRun) {
+            throw new MiniError(line, "RuntimeError",
+                    "asyncio.run لا تعمل داخل حلقة أحداث تعمل بالفعل");
+        }
+        if (!(coroObj instanceof PyCoroutine)
+                && !(coroObj instanceof PyTask)) {
+            throw new MiniError(line, "TypeError",
+                    "asyncio.run تحتاج coroutine");
+        }
+        interp.inAsyncioRun = true;
+        try {
+            Object result = coroObj instanceof PyTask
+                    ? runTask(interp, (PyTask) coroObj, line)
+                    : executeCoroutine(interp, (PyCoroutine) coroObj, line);
+            // Drain tasks created during the run, in creation order.
+            int guard = 0;
+            while (!interp.pendingTasks.isEmpty()) {
+                if (++guard > MAX_LOOP_ITERATIONS) {
+                    throw limitError(line, "تجاوز حد عدد مهام asyncio");
+                }
+                PyTask task = interp.pendingTasks.get(0);
+                if (task.done) {
+                    interp.pendingTasks.remove(task);
+                    continue;
+                }
+                runTask(interp, task, line);
+            }
+            return result;
+        } finally {
+            interp.inAsyncioRun = false;
+            for (PyTask task : new ArrayList<PyTask>(interp.pendingTasks)) {
+                task.cancelled = true;
+                task.done = true;
+                task.coro.state = 3;
+            }
+            interp.pendingTasks.clear();
+        }
+    }
+
+
+    // ------------------------------------------------------ virtual os / sys
+    // Everything is simulated inside a /virtual sandbox rooted in the
+    // in-memory virtual files. No real file system, environment, process
+    // or network access is possible through these modules.
+
+    private static String normalizeVirtualPath(Interp interp, String path,
+                                               int line) {
+        if (path == null || path.length() > 500) {
+            throw new MiniError(line, "ValueError", "مسار افتراضي غير صالح");
+        }
+        String p = path.replace('\\', '/');
+        if (p.equals("~") || p.startsWith("~/")) {
+            p = "/virtual" + p.substring(1);
+        }
+        if (!p.startsWith("/")) {
+            p = interp.virtualCwd + "/" + p;
+        }
+        if (!p.equals("/virtual") && !p.startsWith("/virtual/")) {
+            p = "/virtual" + p;
+        }
+        List<String> parts = new ArrayList<String>();
+        for (String part : p.split("/")) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part)) {
+                if (parts.size() > 1) parts.remove(parts.size() - 1);
+                continue;
+            }
+            parts.add(part);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) sb.append('/').append(part);
+        return sb.length() == 0 ? "/virtual" : sb.toString();
+    }
+
+    private static String virtualFileKey(Interp interp, String path,
+                                         int line) {
+        String normalized = normalizeVirtualPath(interp, path, line);
+        if (interp.virtualFiles.containsKey(normalized)) return normalized;
+        if (interp.virtualFiles.containsKey(path)) return path;
+        String relative = normalized.startsWith("/virtual/")
+                ? normalized.substring("/virtual/".length()) : normalized;
+        if (interp.virtualFiles.containsKey(relative)) return relative;
+        if (interp.virtualFiles.containsKey("/" + relative)) {
+            return "/" + relative;
+        }
+        return null;
+    }
+
+    private static boolean virtualExists(Interp interp, String path,
+                                         int line) {
+        String normalized = normalizeVirtualPath(interp, path, line);
+        if ("/virtual".equals(normalized)) return true;
+        if (interp.virtualDirs.contains(normalized)) return true;
+        if (virtualFileKey(interp, path, line) != null) return true;
+        String prefix = normalized + "/";
+        for (String key : interp.virtualFiles.keySet()) {
+            String keyPath = key.startsWith("/virtual/")
+                    ? key : "/virtual/" + key.replaceFirst("^/", "");
+            if (keyPath.startsWith(prefix)) return true;
+        }
+        for (String dir : interp.virtualDirs) {
+            if (dir.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    private static boolean virtualIsDir(Interp interp, String path,
+                                        int line) {
+        String normalized = normalizeVirtualPath(interp, path, line);
+        if ("/virtual".equals(normalized)) return true;
+        if (interp.virtualDirs.contains(normalized)) return true;
+        if (virtualFileKey(interp, path, line) != null) return false;
+        String prefix = normalized + "/";
+        for (String key : interp.virtualFiles.keySet()) {
+            String keyPath = key.startsWith("/virtual/")
+                    ? key : "/virtual/" + key.replaceFirst("^/", "");
+            if (keyPath.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    private static List<PyDirEntry> virtualListDir(Interp interp,
+                                                   String path, int line) {
+        String normalized = normalizeVirtualPath(interp, path, line);
+        if (!virtualExists(interp, path, line)) {
+            throw new MiniError(line, "FileNotFoundError",
+                    "المجلد الافتراضي «" + path + "» غير موجود");
+        }
+        if (!virtualIsDir(interp, path, line)) {
+            throw new MiniError(line, "NotADirectoryError",
+                    "«" + path + "» ليس مجلدًا افتراضيًا");
+        }
+        Map<String, Boolean> entries = new LinkedHashMap<String, Boolean>();
+        String prefix = normalized + "/";
+        List<String> allPaths = new ArrayList<String>();
+        for (String key : interp.virtualFiles.keySet()) {
+            allPaths.add(key.startsWith("/virtual/")
+                    ? key : "/virtual/" + key.replaceFirst("^/", ""));
+        }
+        allPaths.addAll(interp.virtualDirs);
+        for (String full : allPaths) {
+            if (!full.startsWith(prefix)) continue;
+            String rest = full.substring(prefix.length());
+            if (rest.isEmpty()) continue;
+            int slash = rest.indexOf('/');
+            String name = slash < 0 ? rest : rest.substring(0, slash);
+            boolean isDir = slash >= 0 || interp.virtualDirs.contains(full);
+            Boolean existing = entries.get(name);
+            entries.put(name, Boolean.TRUE.equals(existing) || isDir);
+        }
+        List<PyDirEntry> out = new ArrayList<PyDirEntry>();
+        for (Map.Entry<String, Boolean> e : entries.entrySet()) {
+            out.add(new PyDirEntry(e.getKey(),
+                    prefix + e.getKey(), e.getValue()));
+        }
+        Collections.sort(out, new Comparator<PyDirEntry>() {
+            public int compare(PyDirEntry a, PyDirEntry b) {
+                return a.name.compareTo(b.name);
+            }
+        });
+        return out;
+    }
+
+    private static Object virtualStat(Interp interp, String path, int line) {
+        String key = virtualFileKey(interp, path, line);
+        long size = key == null ? 0
+                : interp.virtualFiles.get(key).length();
+        List<Object> values = new ArrayList<Object>();
+        values.add(virtualIsDir(interp, path, line) ? 16877L : 33188L);
+        values.add(0L);
+        values.add(0L);
+        values.add(1L);
+        values.add(1000L);
+        values.add(1000L);
+        values.add(size);
+        values.add(0L);
+        values.add(0L);
+        values.add(0L);
+        return new PyNamedTuple("os.stat_result",
+                Arrays.asList("st_mode", "st_ino", "st_dev", "st_nlink",
+                        "st_uid", "st_gid", "st_size", "st_atime",
+                        "st_mtime", "st_ctime"),
+                values);
+    }
+
+    private static PyDict virtualEnviron(Interp interp, int line) {
+        if (interp.virtualEnviron == null) {
+            interp.virtualEnviron = new PyDict();
+            interp.virtualEnviron.put("HOME", "/virtual", line);
+            interp.virtualEnviron.put("PATH", "/virtual/bin", line);
+            interp.virtualEnviron.put("LANG", "C.UTF-8", line);
+            interp.virtualEnviron.put("PWD", "/virtual", line);
+        }
+        return interp.virtualEnviron;
+    }
+
+    private static Object osFunction(Interp interp, String name,
+                                     List<Object> args,
+                                     Map<String, Object> kwargs, int line) {
+        if (nameIn(name, "system", "popen", "fork", "kill", "_exit",
+                "execl", "execv", "execle", "execve", "spawnl", "spawnv",
+                "posix_spawn", "chroot", "setuid", "setgid")) {
+            throw new MiniError(line, "PermissionError",
+                    "os." + name + " غير مسموحة في هذه المحاكاة الآمنة "
+                            + "(لا عمليات ولا نظام حقيقي)");
+        }
+        noKwargs(name, kwargs, line, "exist_ok", "dir_fd");
+        if ("getcwd".equals(name)) {
+            needArgs(name, args, 0, line);
+            return interp.virtualCwd;
+        }
+        if ("chdir".equals(name)) {
+            needArgs(name, args, 1, line);
+            String path = stringArg(args.get(0), line, "المسار");
+            if (!virtualIsDir(interp, path, line)) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "المجلد الافتراضي «" + path + "» غير موجود");
+            }
+            interp.virtualCwd = normalizeVirtualPath(interp, path, line);
+            virtualEnviron(interp, line).put("PWD", interp.virtualCwd,
+                    line);
+            return null;
+        }
+        if ("listdir".equals(name)) {
+            needArgsRange(name, args, 0, 1, line);
+            String path = args.isEmpty() ? "."
+                    : stringArg(args.get(0), line, "المسار");
+            PyList out = new PyList();
+            for (PyDirEntry entry : virtualListDir(interp, path, line)) {
+                out.items.add(entry.name);
+            }
+            return out;
+        }
+        if ("scandir".equals(name)) {
+            needArgsRange(name, args, 0, 1, line);
+            String path = args.isEmpty() ? "."
+                    : stringArg(args.get(0), line, "المسار");
+            final List<PyDirEntry> entries =
+                    virtualListDir(interp, path, line);
+            return new IteratorValue(new PyIterator() {
+                int idx = 0;
+                public boolean hasNext(Interp i, int l) {
+                    return idx < entries.size();
+                }
+                public Object next(Interp i, int l) {
+                    return entries.get(idx++);
+                }
+            });
+        }
+        if ("mkdir".equals(name) || "makedirs".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            String path = stringArg(args.get(0), line, "المسار");
+            String normalized = normalizeVirtualPath(interp, path, line);
+            boolean existOk = kwargs.containsKey("exist_ok")
+                    && truthy(interp, kwargs.get("exist_ok"), line);
+            if (virtualExists(interp, path, line)) {
+                if (existOk && virtualIsDir(interp, path, line)) {
+                    return null;
+                }
+                throw new MiniError(line, "FileExistsError",
+                        "المسار الافتراضي «" + path + "» موجود");
+            }
+            if ("mkdir".equals(name)) {
+                String parent = normalized.substring(0,
+                        normalized.lastIndexOf('/'));
+                if (!parent.isEmpty()
+                        && !virtualIsDir(interp, parent, line)) {
+                    throw new MiniError(line, "FileNotFoundError",
+                            "المجلد الأب الافتراضي غير موجود");
+                }
+                interp.virtualDirs.add(normalized);
+            } else {
+                String current = "";
+                for (String part : normalized.split("/")) {
+                    if (part.isEmpty()) continue;
+                    current += "/" + part;
+                    interp.virtualDirs.add(current);
+                }
+            }
+            checkCollectionSize(interp.virtualDirs.size(), line);
+            return null;
+        }
+        if ("rmdir".equals(name) || "removedirs".equals(name)) {
+            needArgs(name, args, 1, line);
+            String path = stringArg(args.get(0), line, "المسار");
+            String normalized = normalizeVirtualPath(interp, path, line);
+            if (!virtualIsDir(interp, path, line)
+                    || "/virtual".equals(normalized)) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "المجلد الافتراضي «" + path + "» غير موجود");
+            }
+            if (!virtualListDir(interp, path, line).isEmpty()) {
+                throw new MiniError(line, "OSError",
+                        "المجلد الافتراضي غير فارغ");
+            }
+            interp.virtualDirs.remove(normalized);
+            return null;
+        }
+        if ("remove".equals(name) || "unlink".equals(name)) {
+            needArgs(name, args, 1, line);
+            String path = stringArg(args.get(0), line, "المسار");
+            String key = virtualFileKey(interp, path, line);
+            if (key == null) {
+                if (virtualIsDir(interp, path, line)) {
+                    throw new MiniError(line, "IsADirectoryError",
+                            "«" + path + "» مجلد افتراضي");
+                }
+                throw new MiniError(line, "FileNotFoundError",
+                        "الملف الافتراضي «" + path + "» غير موجود");
+            }
+            interp.virtualFiles.remove(key);
+            return null;
+        }
+        if ("rename".equals(name) || "replace".equals(name)
+                || "renames".equals(name)) {
+            needArgs(name, args, 2, line);
+            String src = stringArg(args.get(0), line, "المصدر");
+            String dst = stringArg(args.get(1), line, "الوجهة");
+            String key = virtualFileKey(interp, src, line);
+            if (key == null) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "الملف الافتراضي «" + src + "» غير موجود");
+            }
+            StringBuilder content = interp.virtualFiles.remove(key);
+            String dstKey = virtualFileKey(interp, dst, line);
+            if (dstKey != null) interp.virtualFiles.remove(dstKey);
+            interp.virtualFiles.put(
+                    normalizeVirtualPath(interp, dst, line), content);
+            return null;
+        }
+        if ("stat".equals(name) || "lstat".equals(name)) {
+            needArgs(name, args, 1, line);
+            String path = stringArg(args.get(0), line, "المسار");
+            if (!virtualExists(interp, path, line)) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "المسار الافتراضي «" + path + "» غير موجود");
+            }
+            return virtualStat(interp, path, line);
+        }
+        if ("getenv".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            String key = stringArg(args.get(0), line, "اسم المتغير");
+            PyDict environ = virtualEnviron(interp, line);
+            if (environ.has(key, line)) return environ.get(key, line);
+            return args.size() == 2 ? args.get(1) : null;
+        }
+        if ("putenv".equals(name)) {
+            needArgs(name, args, 2, line);
+            virtualEnviron(interp, line).put(
+                    stringArg(args.get(0), line, "اسم المتغير"),
+                    stringArg(args.get(1), line, "القيمة"), line);
+            return null;
+        }
+        if ("unsetenv".equals(name)) {
+            needArgs(name, args, 1, line);
+            virtualEnviron(interp, line).remove(
+                    stringArg(args.get(0), line, "اسم المتغير"), line);
+            return null;
+        }
+        if ("urandom".equals(name)) {
+            needArgs(name, args, 1, line);
+            long n = strictLong(args.get(0), line, "عدد البايتات");
+            if (n < 0 || n > MAX_STRING_CHARS) {
+                throw limitError(line, "تجاوز حد os.urandom المسموح");
+            }
+            byte[] data = new byte[(int) n];
+            interp.random.nextBytes(data);
+            return new PyBytes(data);
+        }
+        if ("cpu_count".equals(name)) return 1L;
+        if ("getpid".equals(name) || "getppid".equals(name)) return 1L;
+        if ("getuid".equals(name) || "geteuid".equals(name)
+                || "getgid".equals(name) || "getegid".equals(name)) {
+            return 1000L;
+        }
+        if ("strerror".equals(name)) {
+            needArgs(name, args, 1, line);
+            return "خطأ افتراضي " + strictLong(args.get(0), line, "رمز الخطأ");
+        }
+        if ("access".equals(name)) {
+            needArgs(name, args, 2, line);
+            return virtualExists(interp,
+                    stringArg(args.get(0), line, "المسار"), line);
+        }
+        if ("fspath".equals(name)) {
+            needArgs(name, args, 1, line);
+            return stringArg(args.get(0), line, "المسار");
+        }
+        throw new MiniError(line, "AttributeError",
+                "os ليس فيها «" + name + "» في هذه المحاكاة الآمنة");
+    }
+
+    private static String pathJoin(List<String> parts) {
+        String result = "";
+        for (String part : parts) {
+            if (part.isEmpty()) continue;
+            if (part.startsWith("/")) {
+                result = part;
+            } else if (result.isEmpty() || result.endsWith("/")) {
+                result += part;
+            } else {
+                result += "/" + part;
+            }
+        }
+        return result.isEmpty() ? "" : result;
+    }
+
+    private static String pathNorm(String path) {
+        boolean absolute = path.startsWith("/");
+        List<String> parts = new ArrayList<String>();
+        for (String part : path.replace('\\', '/').split("/")) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part)) {
+                if (!parts.isEmpty()
+                        && !"..".equals(parts.get(parts.size() - 1))) {
+                    parts.remove(parts.size() - 1);
+                } else if (!absolute) {
+                    parts.add(part);
+                }
+                continue;
+            }
+            parts.add(part);
+        }
+        String joined = joinStrings(parts, "/");
+        if (absolute) return "/" + joined;
+        return joined.isEmpty() ? "." : joined;
+    }
+
+    private static Object osPathFunction(Interp interp, String name,
+                                         List<Object> args,
+                                         Map<String, Object> kwargs,
+                                         int line) {
+        noKwargs(name, kwargs, line);
+        if ("join".equals(name)) {
+            List<String> parts = new ArrayList<String>();
+            for (Object arg : args) {
+                parts.add(stringArg(arg, line, "جزء المسار"));
+            }
+            return pathJoin(parts);
+        }
+        if ("commonpath".equals(name)) {
+            needArgs(name, args, 1, line);
+            List<Object> paths = materialize(interp, args.get(0), line);
+            if (paths.isEmpty()) {
+                throw new MiniError(line, "ValueError",
+                        "commonpath على قائمة فارغة");
+            }
+            String first = pathNorm(stringArg(paths.get(0), line, "المسار"));
+            String[] common = first.split("/");
+            int commonLen = common.length;
+            for (int i = 1; i < paths.size(); i++) {
+                String[] parts = pathNorm(
+                        stringArg(paths.get(i), line, "المسار")).split("/");
+                int j = 0;
+                while (j < commonLen && j < parts.length
+                        && common[j].equals(parts[j])) j++;
+                commonLen = j;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < commonLen; i++) {
+                if (i > 0) sb.append('/');
+                sb.append(common[i]);
+            }
+            String result = sb.toString();
+            return result.isEmpty()
+                    ? (first.startsWith("/") ? "/" : ".") : result;
+        }
+        if ("commonprefix".equals(name)) {
+            needArgs(name, args, 1, line);
+            List<Object> paths = materialize(interp, args.get(0), line);
+            if (paths.isEmpty()) return "";
+            String prefix = stringArg(paths.get(0), line, "المسار");
+            for (int i = 1; i < paths.size(); i++) {
+                String other = stringArg(paths.get(i), line, "المسار");
+                int j = 0;
+                while (j < prefix.length() && j < other.length()
+                        && prefix.charAt(j) == other.charAt(j)) j++;
+                prefix = prefix.substring(0, j);
+            }
+            return prefix;
+        }
+        if ("relpath".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            String path = normalizeVirtualPath(interp,
+                    stringArg(args.get(0), line, "المسار"), line);
+            String start = args.size() == 2
+                    ? normalizeVirtualPath(interp,
+                            stringArg(args.get(1), line, "البداية"), line)
+                    : interp.virtualCwd;
+            String[] pathParts = path.split("/");
+            String[] startParts = start.split("/");
+            int i = 0;
+            while (i < pathParts.length && i < startParts.length
+                    && pathParts[i].equals(startParts[i])) i++;
+            List<String> out = new ArrayList<String>();
+            for (int j = i; j < startParts.length; j++) {
+                if (!startParts[j].isEmpty()) out.add("..");
+            }
+            for (int j = i; j < pathParts.length; j++) {
+                if (!pathParts[j].isEmpty()) out.add(pathParts[j]);
+            }
+            return out.isEmpty() ? "." : joinStrings(out, "/");
+        }
+        needArgs(name, args, name.equals("samefile") ? 2 : 1, line);
+        String path = stringArg(args.get(0), line, "المسار");
+        String clean = path.replace('\\', '/');
+        if ("basename".equals(name)) {
+            String trimmed = clean;
+            while (trimmed.endsWith("/") && trimmed.length() > 1) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            int slash = trimmed.lastIndexOf('/');
+            return slash < 0 ? trimmed : trimmed.substring(slash + 1);
+        }
+        if ("dirname".equals(name)) {
+            String trimmed = clean;
+            while (trimmed.endsWith("/") && trimmed.length() > 1) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            int slash = trimmed.lastIndexOf('/');
+            if (slash < 0) return "";
+            if (slash == 0) return "/";
+            return trimmed.substring(0, slash);
+        }
+        if ("split".equals(name)) {
+            List<Object> pair = new ArrayList<Object>();
+            pair.add(osPathFunction(interp, "dirname", args, kwargs, line));
+            pair.add(osPathFunction(interp, "basename", args, kwargs, line));
+            return new PyTuple(pair);
+        }
+        if ("splitext".equals(name)) {
+            String base = (String) osPathFunction(interp, "basename",
+                    args, kwargs, line);
+            int dot = base.lastIndexOf('.');
+            List<Object> pair = new ArrayList<Object>();
+            if (dot <= 0) {
+                pair.add(path);
+                pair.add("");
+            } else {
+                pair.add(path.substring(0, path.length()
+                        - (base.length() - dot)));
+                pair.add(base.substring(dot));
+            }
+            return new PyTuple(pair);
+        }
+        if ("splitdrive".equals(name)) {
+            List<Object> pair = new ArrayList<Object>();
+            pair.add("");
+            pair.add(path);
+            return new PyTuple(pair);
+        }
+        if ("normpath".equals(name)) return pathNorm(clean);
+        if ("abspath".equals(name) || "realpath".equals(name)) {
+            return normalizeVirtualPath(interp, path, line);
+        }
+        if ("expanduser".equals(name)) {
+            if (clean.equals("~") || clean.startsWith("~/")) {
+                return "/virtual" + clean.substring(1);
+            }
+            return path;
+        }
+        if ("expandvars".equals(name)) {
+            String result = path;
+            PyDict environ = virtualEnviron(interp, line);
+            for (int i = 0; i < environ.size(); i++) {
+                String key = String.valueOf(environ.keys.get(i));
+                String value = String.valueOf(environ.values.get(i));
+                result = result.replace("$" + key, value)
+                        .replace("${" + key + "}", value);
+            }
+            checkStringLength(result, line);
+            return result;
+        }
+        if ("isabs".equals(name)) return clean.startsWith("/");
+        if ("exists".equals(name) || "lexists".equals(name)) {
+            return virtualExists(interp, path, line);
+        }
+        if ("isfile".equals(name)) {
+            return virtualFileKey(interp, path, line) != null;
+        }
+        if ("isdir".equals(name)) return virtualIsDir(interp, path, line);
+        if ("islink".equals(name) || "ismount".equals(name)) return false;
+        if ("getsize".equals(name)) {
+            String key = virtualFileKey(interp, path, line);
+            if (key == null) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "الملف الافتراضي «" + path + "» غير موجود");
+            }
+            return (long) interp.virtualFiles.get(key).length();
+        }
+        if ("getmtime".equals(name) || "getatime".equals(name)
+                || "getctime".equals(name)) {
+            if (!virtualExists(interp, path, line)) {
+                throw new MiniError(line, "FileNotFoundError",
+                        "المسار الافتراضي «" + path + "» غير موجود");
+            }
+            return 0.0;
+        }
+        if ("samefile".equals(name)) {
+            return normalizeVirtualPath(interp, path, line).equals(
+                    normalizeVirtualPath(interp,
+                            stringArg(args.get(1), line, "المسار"), line));
+        }
+        throw new MiniError(line, "AttributeError",
+                "os.path ليس فيها «" + name + "» في هذه المحاكاة الآمنة");
+    }
+
+    private static Object sysFunction(Interp interp, String name,
+                                      List<Object> args,
+                                      Map<String, Object> kwargs, int line) {
+        noKwargs(name, kwargs, line);
+        if ("exit".equals(name)) {
+            needArgsRange(name, args, 0, 1, line);
+            Object code = args.isEmpty() ? null : args.get(0);
+            String message = code == null ? ""
+                    : code instanceof Long ? String.valueOf(code)
+                    : format(interp, code, line);
+            MiniError error = new MiniError(line, "SystemExit", message);
+            List<Object> excArgs = new ArrayList<Object>();
+            if (code != null) excArgs.add(code);
+            error.pyValue = new PyException("SystemExit", message,
+                    new PyTuple(excArgs));
+            throw error;
+        }
+        if ("getrecursionlimit".equals(name)) return (long) MAX_CALL_DEPTH;
+        if ("setrecursionlimit".equals(name)) {
+            needArgs(name, args, 1, line);
+            long limit = strictLong(args.get(0), line, "حد التكرار");
+            if (limit < 1) {
+                throw new MiniError(line, "ValueError",
+                        "حد التكرار يجب أن يكون موجبًا");
+            }
+            return null;
+        }
+        if ("exc_info".equals(name)) {
+            List<Object> triple = new ArrayList<Object>();
+            if (interp.currentExceptions.isEmpty()) {
+                triple.add(null);
+                triple.add(null);
+                triple.add(null);
+            } else {
+                MiniError e = interp.currentExceptions.peek();
+                triple.add(TYPES.containsKey(e.pyType)
+                        ? TYPES.get(e.pyType) : TYPES.get("Exception"));
+                triple.add(exceptionObject(e));
+                triple.add(null);
+            }
+            return new PyTuple(triple);
+        }
+        if ("getsizeof".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            Object v = args.get(0);
+            long size = 64;
+            if (v instanceof String) size += ((String) v).length();
+            else if (v instanceof PyList) {
+                size += ((PyList) v).items.size() * 8L;
+            } else if (v instanceof PyDict) {
+                size += ((PyDict) v).size() * 16L;
+            }
+            return size;
+        }
+        if ("intern".equals(name)) {
+            needArgs(name, args, 1, line);
+            return stringArg(args.get(0), line, "النص");
+        }
+        if ("getdefaultencoding".equals(name)
+                || "getfilesystemencoding".equals(name)) {
+            return "utf-8";
+        }
+        throw new MiniError(line, "AttributeError",
+                "sys ليس فيها «" + name + "» في هذه المحاكاة الآمنة");
+    }
+
+    // ------------------------------------------------------- module functions
+
+    private static Object dataclassesFunction(Interp interp, String name,
+                                              List<Object> args,
+                                              Map<String, Object> kwargs,
+                                              int line) {
+        if ("dataclass".equals(name)) {
+            noKwargs(name, kwargs, line, "init", "repr", "eq", "order",
+                    "unsafe_hash", "frozen", "match_args", "kw_only",
+                    "slots", "weakref_slot");
+            Map<String, Object> options =
+                    new LinkedHashMap<String, Object>(kwargs);
+            if (args.size() == 1 && args.get(0) instanceof PyClass
+                    && kwargs.isEmpty()) {
+                return applyDataclass(interp, (PyClass) args.get(0),
+                        options, line);
+            }
+            needArgsRange(name, args, 0, 0, line);
+            return new BuiltinFn("dataclass-decorator", "dataclass",
+                    options);
+        }
+        if ("field".equals(name)) {
+            needArgsRange(name, args, 0, 0, line);
+            noKwargs(name, kwargs, line, "default", "default_factory",
+                    "init", "repr", "hash", "compare", "metadata", "kw_only");
+            PyFieldSpec spec = new PyFieldSpec();
+            if (kwargs.containsKey("default")
+                    && kwargs.get("default") != DATACLASS_MISSING) {
+                if (kwargs.containsKey("default_factory")) {
+                    throw new MiniError(line, "ValueError",
+                            "لا يمكن تحديد default و default_factory معًا");
+                }
+                spec.hasDefault = true;
+                spec.defaultValue = kwargs.get("default");
+            }
+            if (kwargs.containsKey("default_factory")) {
+                spec.defaultFactory = kwargs.get("default_factory");
+            }
+            spec.init = boolOption(kwargs, "init", true, interp, line);
+            spec.repr = boolOption(kwargs, "repr", true, interp, line);
+            spec.compare = boolOption(kwargs, "compare", true, interp, line);
+            spec.kwOnly = boolOption(kwargs, "kw_only", false, interp, line);
+            return spec;
+        }
+        if ("is_dataclass".equals(name)) {
+            needArgs(name, args, 1, line);
+            Object v = args.get(0);
+            if (v instanceof PyClass) {
+                return ((PyClass) v).dataclassFields != null;
+            }
+            return v instanceof PyInstance
+                    && ((PyInstance) v).klass.dataclassFields != null;
+        }
+        if ("fields".equals(name)) {
+            needArgs(name, args, 1, line);
+            PyClass klass = dataclassClassOf(args.get(0), line);
+            List<Object> out = new ArrayList<Object>();
+            for (DataclassField f : klass.dataclassFields) {
+                if (!f.initVar) out.add(f);
+            }
+            return new PyTuple(out);
+        }
+        if ("asdict".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (!(args.get(0) instanceof PyInstance)
+                    || ((PyInstance) args.get(0)).klass.dataclassFields
+                            == null) {
+                throw new MiniError(line, "TypeError",
+                        "asdict تحتاج نسخة dataclass");
+            }
+            return dataclassAsDict(interp, args.get(0), line, 0);
+        }
+        if ("astuple".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (!(args.get(0) instanceof PyInstance)
+                    || ((PyInstance) args.get(0)).klass.dataclassFields
+                            == null) {
+                throw new MiniError(line, "TypeError",
+                        "astuple تحتاج نسخة dataclass");
+            }
+            PyInstance inst = (PyInstance) args.get(0);
+            List<Object> out = new ArrayList<Object>();
+            for (DataclassField f : inst.klass.dataclassFields) {
+                if (f.initVar) continue;
+                Object v = inst.fields.get(f.name);
+                out.add(v instanceof PyInstance
+                        && ((PyInstance) v).klass.dataclassFields != null
+                        ? dataclassesFunction(interp, "astuple",
+                                singleArg(v), noKwargs(), line)
+                        : deepCopyValue(interp, v, line, true,
+                                new IdentityHashMap<Object, Object>(), 0));
+            }
+            return new PyTuple(out);
+        }
+        if ("replace".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (!(args.get(0) instanceof PyInstance)
+                    || ((PyInstance) args.get(0)).klass.dataclassFields
+                            == null) {
+                throw new MiniError(line, "TypeError",
+                        "replace تحتاج نسخة dataclass");
+            }
+            PyInstance inst = (PyInstance) args.get(0);
+            Map<String, Object> initKwargs =
+                    new LinkedHashMap<String, Object>();
+            for (DataclassField f : inst.klass.dataclassFields) {
+                if (!f.init) continue;
+                if (kwargs.containsKey(f.name)) {
+                    initKwargs.put(f.name, kwargs.get(f.name));
+                } else if (!f.initVar
+                        && inst.fields.containsKey(f.name)) {
+                    initKwargs.put(f.name, inst.fields.get(f.name));
+                }
+            }
+            for (String key : kwargs.keySet()) {
+                if (!initKwargs.containsKey(key)) {
+                    throw new MiniError(line, "ValueError",
+                            "لا حقل init باسم «" + key + "»");
+                }
+            }
+            return instantiateDataclass(interp, inst.klass, noArgs(),
+                    initKwargs, line);
+        }
+        if ("make_dataclass".equals(name)) {
+            needArgsRange(name, args, 2, 3, line);
+            String className = stringArg(args.get(0), line, "اسم الفئة");
+            PyClass klass = new PyClass(className,
+                    new LinkedHashMap<String, Object>(), null);
+            for (Object item : materialize(interp, args.get(1), line)) {
+                if (item instanceof String) {
+                    klass.annotations.put((String) item,
+                            new PyTypingAlias("Any",
+                                    new ArrayList<Object>()));
+                } else {
+                    List<Object> parts = materialize(interp, item, line);
+                    String fieldName = stringArg(parts.get(0), line,
+                            "اسم الحقل");
+                    klass.annotations.put(fieldName,
+                            parts.size() > 1 ? parts.get(1)
+                                    : new PyTypingAlias("Any",
+                                            new ArrayList<Object>()));
+                    if (parts.size() > 2) {
+                        klass.attrs.put(fieldName, parts.get(2));
+                    }
+                }
+            }
+            return applyDataclass(interp, klass, kwargs, line);
+        }
+        throw new MiniError(line, "AttributeError",
+                "dataclasses ليس فيها «" + name + "»");
+    }
+
+    private static PyClass dataclassClassOf(Object v, int line) {
+        PyClass klass = v instanceof PyClass ? (PyClass) v
+                : v instanceof PyInstance ? ((PyInstance) v).klass : null;
+        if (klass == null || klass.dataclassFields == null) {
+            throw new MiniError(line, "TypeError",
+                    "يُتوقع فئة أو نسخة dataclass");
+        }
+        return klass;
+    }
+
+    private static Object typingFunction(Interp interp, String name,
+                                         List<Object> args,
+                                         Map<String, Object> kwargs,
+                                         int line) {
+        if ("cast".equals(name) || "assert_type".equals(name)) {
+            needArgs(name, args, 2, line);
+            return args.get(1);
+        }
+        if ("reveal_type".equals(name)) {
+            needArgs(name, args, 1, line);
+            interp.write("Runtime type is '"
+                    + typeName(args.get(0)) + "'\n", line);
+            return null;
+        }
+        if ("get_args".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (args.get(0) instanceof PyTypingAlias) {
+                return new PyTuple(new ArrayList<Object>(
+                        ((PyTypingAlias) args.get(0)).args));
+            }
+            return new PyTuple(new ArrayList<Object>());
+        }
+        if ("get_origin".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (args.get(0) instanceof PyTypingAlias) {
+                return typingOrigin((PyTypingAlias) args.get(0));
+            }
+            return null;
+        }
+        if ("TypeVar".equals(name)) {
+            needArgsRange(name, args, 1, 1, line);
+            String varName = stringArg(args.get(0), line, "اسم TypeVar");
+            List<Object> typeArgs = new ArrayList<Object>();
+            typeArgs.add(varName);
+            return new PyTypingAlias("TypeVar", typeArgs);
+        }
+        if ("NewType".equals(name)) {
+            needArgs(name, args, 2, line);
+            return new PyNewType(stringArg(args.get(0), line, "اسم NewType"));
+        }
+        if ("override".equals(name) || "final".equals(name)
+                || "runtime_checkable".equals(name)) {
+            needArgs(name, args, 1, line);
+            return args.get(0);
+        }
+        if ("get_type_hints".equals(name)) {
+            needArgsRange(name, args, 1, 1, line);
+            PyDict dict = new PyDict();
+            if (args.get(0) instanceof PyClass) {
+                for (Map.Entry<String, Object> e
+                        : ((PyClass) args.get(0)).annotations.entrySet()) {
+                    dict.put(e.getKey(), e.getValue(), line);
+                }
+            }
+            return dict;
+        }
+        if ("is_typeddict".equals(name)) {
+            needArgs(name, args, 1, line);
+            return args.get(0) instanceof PyClass
+                    && ((PyClass) args.get(0)).isTypedDict;
+        }
+        if ("dataclass_transform".equals(name)) {
+            return new BuiltinFn("typing-identity-decorator",
+                    "dataclass_transform", null);
+        }
+        throw new MiniError(line, "AttributeError",
+                "typing ليس فيها «" + name + "»");
+    }
+
+    private static Object asyncioFunction(Interp interp, String name,
+                                          List<Object> args,
+                                          Map<String, Object> kwargs,
+                                          int line) {
+        if ("run".equals(name)) {
+            needArgs(name, args, 1, line);
+            noKwargs(name, kwargs, line, "debug");
+            return asyncioRun(interp, args.get(0), line);
+        }
+        if ("sleep".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            noKwargs(name, kwargs, line, "result");
+            Object result = args.size() == 2 ? args.get(1)
+                    : kwargs.get("result");
+            return new PyAwaitable("sleep", args.get(0), result, false);
+        }
+        if ("gather".equals(name)) {
+            noKwargs(name, kwargs, line, "return_exceptions");
+            boolean returnExceptions = kwargs.containsKey(
+                    "return_exceptions")
+                    && truthy(interp, kwargs.get("return_exceptions"), line);
+            return new PyAwaitable("gather",
+                    new ArrayList<Object>(args), null, returnExceptions);
+        }
+        if ("create_task".equals(name)
+                || "ensure_future".equals(name)) {
+            needArgs(name, args, 1, line);
+            noKwargs(name, kwargs, line, "name");
+            if (args.get(0) instanceof PyAwaitable
+                    || args.get(0) instanceof PyGenerator) {
+                throw new MiniError(line, "TypeError",
+                        "create_task تحتاج coroutine");
+            }
+            return makeTask(interp, args.get(0), kwargs, line);
+        }
+        if ("wait_for".equals(name)) {
+            needArgsRange(name, args, 1, 2, line);
+            noKwargs(name, kwargs, line, "timeout");
+            Object awaitable = args.get(0) instanceof PyCoroutine
+                    ? makeTask(interp, args.get(0), noKwargs(), line)
+                    : args.get(0);
+            Object timeout = args.size() == 2 ? args.get(1)
+                    : kwargs.get("timeout");
+            return new PyAwaitable("wait_for", awaitable, timeout,
+                    false);
+        }
+        if ("shield".equals(name)) {
+            needArgs(name, args, 1, line);
+            return args.get(0) instanceof PyCoroutine
+                    ? makeTask(interp, args.get(0), noKwargs(), line)
+                    : args.get(0);
+        }
+        if ("current_task".equals(name)) return interp.currentTask;
+        if ("all_tasks".equals(name)) {
+            PySet set = new PySet();
+            for (PyTask task : interp.pendingTasks) set.add(task, line);
+            if (interp.currentTask != null) {
+                set.add(interp.currentTask, line);
+            }
+            return set;
+        }
+        if ("get_event_loop".equals(name)
+                || "new_event_loop".equals(name)
+                || "get_running_loop".equals(name)) {
+            return new PyEventLoop();
+        }
+        if ("set_event_loop".equals(name)) return null;
+        if ("Queue".equals(name) || "Event".equals(name)
+                || "Lock".equals(name) || "Semaphore".equals(name)) {
+            PyAsyncPrimitive prim = new PyAsyncPrimitive(name);
+            if ("Queue".equals(name)) {
+                long maxsize = args.isEmpty()
+                        ? (kwargs.containsKey("maxsize")
+                                ? strictLong(kwargs.get("maxsize"), line,
+                                        "maxsize") : 0)
+                        : strictLong(args.get(0), line, "maxsize");
+                prim.maxsize = (int) Math.max(0,
+                        Math.min(maxsize, MAX_COLLECTION_SIZE));
+            }
+            if ("Semaphore".equals(name)) {
+                prim.value = args.isEmpty() ? 1
+                        : (int) strictLong(args.get(0), line, "value");
+            }
+            return prim;
+        }
+        throw new MiniError(line, "AttributeError",
+                "asyncio ليس فيها «" + name + "» في هذه المحاكاة");
+    }
+
+    private static Object enumFunction(Interp interp, String name,
+                                       List<Object> args,
+                                       Map<String, Object> kwargs,
+                                       int line) {
+        if ("auto".equals(name)) {
+            needArgs(name, args, 0, line);
+            noKwargs(name, kwargs, line);
+            return PyEnumAuto.INSTANCE;
+        }
+        if ("unique".equals(name)) {
+            needArgs(name, args, 1, line);
+            if (args.get(0) instanceof PyClass
+                    && ((PyClass) args.get(0)).enumMembers != null) {
+                Set<Object> seen = new LinkedHashSet<Object>();
+                for (PyInstance member
+                        : ((PyClass) args.get(0)).enumMembers.values()) {
+                    if (!seen.add(member)) {
+                        throw new MiniError(line, "ValueError",
+                                "قيم مكررة في enum مع @unique");
+                    }
+                }
+            }
+            return args.get(0);
+        }
+        throw new MiniError(line, "AttributeError",
+                "enum ليس فيها «" + name + "»");
+    }
+
+    private static Object abcFunction(Interp interp, String name,
+                                      List<Object> args,
+                                      Map<String, Object> kwargs, int line) {
+        if ("abstractmethod".equals(name)) {
+            needArgs(name, args, 1, line);
+            noKwargs(name, kwargs, line);
+            Object v = args.get(0);
+            if (v instanceof PyFunction) {
+                ((PyFunction) v).isAbstract = true;
+                return v;
+            }
+            if (v instanceof PyStaticMethod) {
+                ((PyStaticMethod) v).fn.isAbstract = true;
+                return v;
+            }
+            if (v instanceof PyClassMethod) {
+                ((PyClassMethod) v).fn.isAbstract = true;
+                return v;
+            }
+            if (v instanceof PyProperty) {
+                PyProperty prop = (PyProperty) v;
+                if (prop.getter != null) prop.getter.isAbstract = true;
+                return v;
+            }
+            throw new MiniError(line, "TypeError",
+                    "@abstractmethod تُستخدم على طريقة");
+        }
+        if ("get_cache_token".equals(name)) return 0L;
+        throw new MiniError(line, "AttributeError",
+                "abc ليس فيها «" + name + "»");
+    }
+
+
     // ------------------------------------------- expanded offline libraries
     // Safe, bounded, pure-Java simulations of a wide slice of the Python
     // standard library. No network, no real files, no reflection, no
@@ -7451,7 +12604,8 @@ public final class MiniPython {
             + " و itertools و string و textwrap و fractions و decimal و heapq و bisect"
             + " و operator و unicodedata و calendar و copy و pprint و html و base64"
             + " و hashlib و functools و array و pathlib و urllib.parse و contextlib"
-            + " و fnmatch (محاكاة آمنة دون نت)";
+            + " و fnmatch و dataclasses و typing و asyncio و enum و abc"
+            + " و os و os.path و sys (محاكاة آمنة دون نت أو ملفات حقيقية)";
 
     private static class PyCounter extends PyDict { }
     private static class PyDefaultDict extends PyDict { Object factory; }
@@ -10935,6 +16089,26 @@ public final class MiniPython {
         return nativeMethod2(interp, receiver, name, args, kwargs, line);
     }
 
+    private static BigDecimal decimalSqrt(BigDecimal d, MathContext mc) {
+        if (d.signum() == 0) return BigDecimal.ZERO;
+        MathContext work = new MathContext(mc.getPrecision() + 10,
+                RoundingMode.HALF_EVEN);
+        double approx = Math.sqrt(d.doubleValue());
+        BigDecimal x = approx > 0 && Double.isFinite(approx)
+                ? BigDecimal.valueOf(approx) : BigDecimal.ONE;
+        BigDecimal two = new BigDecimal(2);
+        for (int i = 0; i < 100; i++) {
+            BigDecimal next = x.add(d.divide(x, work), work)
+                    .divide(two, work);
+            if (next.compareTo(x) == 0) {
+                x = next;
+                break;
+            }
+            x = next;
+        }
+        return x.round(mc);
+    }
+
     private static Object decimalMethod(Interp interp, PyDecimal receiver, String name,
                                         List<Object> args, Map<String, Object> kwargs,
                                         int line) {
@@ -11009,7 +16183,7 @@ public final class MiniPython {
             if (d.signum() < 0) {
                 throw new MiniError(line, "InvalidOperation", "sqrt لعدد سالب");
             }
-            return checkedDecimal(BigDecimal.valueOf(Math.sqrt(d.doubleValue())), line);
+            return checkedDecimal(decimalSqrt(d, mc), line);
         }
         if ("exp".equals(name)) {
             needArgs(name, args, 0, line);
@@ -13502,7 +18676,9 @@ public final class MiniPython {
                 "fractions", "decimal", "heapq", "bisect", "operator",
                 "unicodedata", "calendar", "copy", "pprint", "html", "base64",
                 "hashlib", "functools", "array", "pathlib", "urllib",
-                "urllib.parse", "contextlib", "fnmatch");
+                "urllib.parse", "contextlib", "fnmatch", "dataclasses",
+                "typing", "asyncio", "enum", "abc", "os", "os.path", "sys",
+                "__future__", "collections.abc");
     }
 
     private static PyModule buildModule(Interp interp, String name, int line) {
@@ -13701,9 +18877,168 @@ public final class MiniPython {
                     "urlencode", "parse_qs", "parse_qsl", "urlparse", "urlsplit",
                     "urljoin", "urlunsplit", "urlunparse");
         } else if ("contextlib".equals(name)) {
-            addModuleFns(module, "suppress", "closing", "nullcontext");
+            addModuleFns(module, "suppress", "closing", "nullcontext",
+                    "contextmanager", "asynccontextmanager", "ExitStack",
+                    "AsyncExitStack");
         } else if ("fnmatch".equals(name)) {
             addModuleFns(module, "fnmatch", "fnmatchcase", "filter", "translate");
+        } else if ("dataclasses".equals(name)) {
+            addModuleFns(module, "dataclass", "field", "is_dataclass",
+                    "fields", "asdict", "astuple", "replace",
+                    "make_dataclass");
+            module.members.put("MISSING", DATACLASS_MISSING);
+            module.members.put("KW_ONLY", DATACLASS_KW_ONLY);
+            module.members.put("InitVar", new PyTypingAlias("InitVar",
+                    new ArrayList<Object>()));
+            module.members.put("ClassVar", new PyTypingAlias("ClassVar",
+                    new ArrayList<Object>()));
+            PyClass fieldClass = new PyClass("Field",
+                    new LinkedHashMap<String, Object>(), TYPES.get("object"));
+            fieldClass.nativeId = "dataclass-field";
+            module.members.put("Field", fieldClass);
+        } else if ("typing".equals(name)) {
+            String[] aliases = {"Any", "List", "Dict", "Set", "FrozenSet",
+                    "Tuple", "Optional", "Union", "Callable", "Iterable",
+                    "Iterator", "Sequence", "MutableSequence", "Mapping",
+                    "MutableMapping", "Collection", "Literal", "Annotated",
+                    "Final", "ClassVar", "Generic", "Protocol", "TypedDict",
+                    "NamedTuple", "Type", "Self", "Never", "NoReturn",
+                    "Awaitable", "Coroutine", "AsyncIterable",
+                    "AsyncIterator", "Generator", "Hashable", "Sized",
+                    "Text", "Deque", "DefaultDict", "Counter",
+                    "OrderedDict", "ChainMap", "Pattern", "Match",
+                    "Concatenate", "ParamSpec", "TypeGuard", "TypeAlias",
+                    "Required", "NotRequired", "ReadOnly", "Unpack"};
+            for (String alias : aliases) {
+                module.members.put(alias, new PyTypingAlias(alias,
+                        new ArrayList<Object>()));
+            }
+            module.members.put("TYPE_CHECKING", false);
+            addModuleFns(module, "cast", "get_args", "get_origin",
+                    "TypeVar", "NewType", "assert_type", "reveal_type",
+                    "override", "final", "runtime_checkable",
+                    "get_type_hints", "is_typeddict", "dataclass_transform");
+        } else if ("asyncio".equals(name)) {
+            addModuleFns(module, "run", "sleep", "gather", "create_task",
+                    "ensure_future", "wait_for", "shield", "current_task",
+                    "all_tasks", "get_event_loop", "new_event_loop",
+                    "get_running_loop", "set_event_loop", "Queue", "Event",
+                    "Lock", "Semaphore");
+            module.members.put("CancelledError",
+                    TYPES.get("CancelledError") == null
+                            ? TYPES.get("Exception")
+                            : TYPES.get("CancelledError"));
+            module.members.put("TimeoutError", TYPES.get("TimeoutError"));
+            module.members.put("Task", new PyTypingAlias("Task",
+                    new ArrayList<Object>()));
+            module.members.put("Future", new PyTypingAlias("Task",
+                    new ArrayList<Object>()));
+        } else if ("enum".equals(name)) {
+            for (String enumName : new String[]{"Enum", "IntEnum",
+                    "StrEnum", "Flag", "IntFlag"}) {
+                PyClass enumClass = new PyClass(enumName,
+                        new LinkedHashMap<String, Object>(),
+                        TYPES.get("object"));
+                enumClass.nativeId = enumName;
+                enumClass.isEnumClass = true;
+                enumClass.isIntEnum = enumName.contains("Int");
+                enumClass.isStrEnum = "StrEnum".equals(enumName);
+                module.members.put(enumName, enumClass);
+            }
+            addModuleFns(module, "auto", "unique");
+        } else if ("abc".equals(name)) {
+            PyClass abcClass = new PyClass("ABC",
+                    new LinkedHashMap<String, Object>(), TYPES.get("object"));
+            abcClass.nativeId = "ABC";
+            abcClass.abstractMethods = new LinkedHashSet<String>();
+            module.members.put("ABC", abcClass);
+            module.members.put("ABCMeta", abcClass);
+            addModuleFns(module, "abstractmethod", "get_cache_token");
+        } else if ("collections.abc".equals(name)) {
+            String[] aliases = {"Iterable", "Iterator", "Sequence",
+                    "Mapping", "MutableMapping", "Callable", "Collection",
+                    "Hashable", "Sized", "Generator", "Coroutine",
+                    "Awaitable", "AsyncIterable", "AsyncIterator", "Set",
+                    "MutableSet", "MutableSequence"};
+            for (String alias : aliases) {
+                module.members.put(alias, new PyTypingAlias(alias,
+                        new ArrayList<Object>()));
+            }
+        } else if ("__future__".equals(name)) {
+            module.members.put("annotations", new PySentinel("annotations"));
+        } else if ("os".equals(name)) {
+            module.members.put("name", "posix");
+            module.members.put("sep", "/");
+            module.members.put("altsep", null);
+            module.members.put("pathsep", ":");
+            module.members.put("linesep", "\n");
+            module.members.put("curdir", ".");
+            module.members.put("pardir", "..");
+            module.members.put("extsep", ".");
+            module.members.put("devnull", "/dev/null");
+            module.members.put("environ", virtualEnviron(interp, line));
+            module.members.put("path", getModule(interp, "os.path", line));
+            module.members.put("F_OK", 0L);
+            module.members.put("R_OK", 4L);
+            module.members.put("W_OK", 2L);
+            module.members.put("X_OK", 1L);
+            addModuleFns(module, "getcwd", "chdir", "listdir", "scandir",
+                    "mkdir", "makedirs", "rmdir", "removedirs", "remove",
+                    "unlink", "rename", "replace", "renames", "stat",
+                    "lstat", "getenv", "putenv", "unsetenv", "urandom",
+                    "cpu_count", "getpid", "getppid", "getuid", "geteuid",
+                    "getgid", "getegid", "strerror", "access", "fspath",
+                    "system", "popen", "fork", "kill", "_exit");
+        } else if ("os.path".equals(name)) {
+            module.members.put("sep", "/");
+            module.members.put("altsep", null);
+            module.members.put("pathsep", ":");
+            module.members.put("curdir", ".");
+            module.members.put("pardir", "..");
+            module.members.put("extsep", ".");
+            module.members.put("devnull", "/dev/null");
+            addModuleFns(module, "join", "basename", "dirname", "split",
+                    "splitext", "splitdrive", "normpath", "abspath",
+                    "realpath", "relpath", "expanduser", "expandvars",
+                    "isabs", "exists", "lexists", "isfile", "isdir",
+                    "islink", "ismount", "getsize", "getmtime", "getatime",
+                    "getctime", "commonpath", "commonprefix", "samefile");
+        } else if ("sys".equals(name)) {
+            module.members.put("version",
+                    "3.12.0 (MiniPython simulated, safe subset)");
+            List<Object> versionInfo = new ArrayList<Object>();
+            versionInfo.add(3L);
+            versionInfo.add(12L);
+            versionInfo.add(0L);
+            versionInfo.add("final");
+            versionInfo.add(0L);
+            module.members.put("version_info", new PyNamedTuple(
+                    "version_info",
+                    Arrays.asList("major", "minor", "micro",
+                            "releaselevel", "serial"),
+                    versionInfo));
+            module.members.put("platform", "android");
+            PyList argv = new PyList();
+            argv.items.add("<minipython>");
+            module.members.put("argv", argv);
+            module.members.put("path", new PyList());
+            PyDict modules = new PyDict();
+            for (Map.Entry<String, PyModule> e
+                    : interp.modules.entrySet()) {
+                modules.put(e.getKey(), e.getValue(), line);
+            }
+            modules.put("sys", module, line);
+            module.members.put("modules", modules);
+            module.members.put("maxsize", Long.MAX_VALUE);
+            module.members.put("byteorder", "little");
+            module.members.put("executable", "");
+            module.members.put("stdin", new PyStdStream("stdin"));
+            module.members.put("stdout", new PyStdStream("stdout"));
+            module.members.put("stderr", new PyStdStream("stderr"));
+            module.members.put("dont_write_bytecode", true);
+            addModuleFns(module, "exit", "getrecursionlimit",
+                    "setrecursionlimit", "exc_info", "getsizeof", "intern",
+                    "getdefaultencoding", "getfilesystemencoding");
         }
         return module;
     }
@@ -13787,6 +19122,30 @@ public final class MiniPython {
         }
         if ("fnmatch".equals(module)) {
             return fnmatchFunction(interp, name, args, kwargs, line);
+        }
+        if ("dataclasses".equals(module)) {
+            return dataclassesFunction(interp, name, args, kwargs, line);
+        }
+        if ("typing".equals(module)) {
+            return typingFunction(interp, name, args, kwargs, line);
+        }
+        if ("asyncio".equals(module)) {
+            return asyncioFunction(interp, name, args, kwargs, line);
+        }
+        if ("enum".equals(module)) {
+            return enumFunction(interp, name, args, kwargs, line);
+        }
+        if ("abc".equals(module)) {
+            return abcFunction(interp, name, args, kwargs, line);
+        }
+        if ("os".equals(module)) {
+            return osFunction(interp, name, args, kwargs, line);
+        }
+        if ("os.path".equals(module)) {
+            return osPathFunction(interp, name, args, kwargs, line);
+        }
+        if ("sys".equals(module)) {
+            return sysFunction(interp, name, args, kwargs, line);
         }
         throw new MiniError(line, "ModuleNotFoundError", "وحدة غير مدعومة: " + module);
     }
@@ -15431,6 +20790,21 @@ public final class MiniPython {
                     .trim().toUpperCase(Locale.US);
             Integer cp = unicodeLookup(wanted);
             if (cp == null) {
+                interp.step(line, 200);
+                for (int candidate = 0; candidate <= 0xFFFF; candidate++) {
+                    String candidateName;
+                    try {
+                        candidateName = Character.getName(candidate);
+                    } catch (LinkageError e) {
+                        break;
+                    }
+                    if (wanted.equals(candidateName)) {
+                        cp = candidate;
+                        break;
+                    }
+                }
+            }
+            if (cp == null) {
                 throw new MiniError(line, "KeyError",
                         "اسم يونيكود غير معروف في هذه المحاكاة الجزئية: " + wanted);
             }
@@ -16657,6 +22031,21 @@ public final class MiniPython {
     private static Object contextlibFunction(Interp interp, String name,
                                              List<Object> args,
                                              Map<String, Object> kwargs, int line) {
+        if ("contextmanager".equals(name)
+                || "asynccontextmanager".equals(name)) {
+            needArgs(name, args, 1, line);
+            noKwargs(name, kwargs, line);
+            Object result = callValue(interp,
+                    new BuiltinFn("contextmanager-decorator", name,
+                            "asynccontextmanager".equals(name)),
+                    args, noKwargs(), line);
+            return result;
+        }
+        if ("ExitStack".equals(name) || "AsyncExitStack".equals(name)) {
+            needArgs(name, args, 0, line);
+            noKwargs(name, kwargs, line);
+            return new PyExitStack("AsyncExitStack".equals(name));
+        }
         noKwargs(name, kwargs, line);
         if ("suppress".equals(name)) {
             return new PyContextManager("suppress",

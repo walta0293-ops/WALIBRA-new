@@ -109,6 +109,8 @@ public class MainActivity extends Activity {
     Button floatBtn;
     TextToSpeech tts; MediaPlayer music;
     File videoFile; String pendingVideoName = "";
+    WifiDirect wifi; boolean wifiWanted = false;
+    VideoCompressor.Handle compressHandle;
     final List<String> assistQueue = new ArrayList<>();
     int quizTimerSec = 0; boolean quizTimerRun = false;
 
@@ -340,6 +342,13 @@ public class MainActivity extends Activity {
         panel.addView(head(role == Role.SINGLE ? "وضع الجهاز الواحد" : "لوحة المرسل"));
         if (role == Role.SENDER) { panel.addView(qrView()); panel.addView(label("امسح QR بالمستقبل — يحمل العنوان والرمز وملح التشفير. الاتصال مشفّر AES-GCM.",14)); }
         if (role == Role.SENDER) panel.addView(label("الاتصال في ٣ خطوات:\n١ صِل الجهازين بنقطة اتصال واحدة أو الواي فاي نفسه (دون نت).\n٢ على المستقبل: سيجد هذا الجهاز وحده تلقائيًا، ثم أدخل الرمز: " + pairingCode + "\n٣ وافق هنا عند ظهور رقم التحقق.\nعنوان هذا الجهاز (احتياط يدوي فقط): " + localIp(), 16));
+        if (role == Role.SENDER) {
+            LinearLayout rw = row();
+            rw.addView(btn("Wi-Fi Direct: إنشاء مجموعة", v -> wifiDirectSender()));
+            rw.addView(btn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
+            panel.addView(rw);
+            panel.addView(label("بديل دون نقطة اتصال: أنشئ مجموعة Wi-Fi Direct هنا، وعلى المستقبل اضغط «Wi-Fi Direct: ابحث عن المرسل» واختر هذا الجهاز، ثم أدخل الرمز كالمعتاد.", 13));
+        }
         LinearLayout r1 = row();
         r1.addView(btn("عرض الآن", v -> pushScene()));
         r1.addView(btn("استراحة آمنة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
@@ -417,6 +426,7 @@ public class MainActivity extends Activity {
         panel.addView(rv2);
         LinearLayout rv3 = row();
         rv3.addView(btn("إعادة إرسال الفيديو (يستأنف)", v -> retryConnect()));
+        rv3.addView(btn("ضغط الفيديو قبل الإرسال", v -> compressVideoUi()));
         rv3.addView(btn("إيقاف الإرسال", v -> { cancelSend = true; toast("سيتوقف الإرسال، وما وصل يبقى للاستئناف"); }));
         panel.addView(rv3);
         panel.addView(label("الفيديو الكبير لا يعلّق: يُرسل بأجزاء صغيرة مع تأكيد وصول، وشريط تقدم، واستئناف من حيث توقف عند أي قطع، ولا يظهر على المستقبل قبل تجهيزه كاملًا.", 13));
@@ -1684,17 +1694,21 @@ public class MainActivity extends Activity {
                 byte[] data = Base64.decode(s.optString("img"), Base64.DEFAULT);
                 Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
                 Bitmap outBmp;
+                final String[] bgNote = {""};
                 if (removeBg) {
-                    int key = bmp.getPixel(2, 2);
-                    outBmp = bmp.copy(Bitmap.Config.ARGB_8888, true);
-                    for (int y = 0; y < outBmp.getHeight(); y++)
-                        for (int x = 0; x < outBmp.getWidth(); x++) {
-                            int c = outBmp.getPixel(x, y);
-                            int dist = Math.abs(Color.red(c) - Color.red(key))
-                                + Math.abs(Color.green(c) - Color.green(key))
-                                + Math.abs(Color.blue(c) - Color.blue(key));
-                            if (dist < 90) outBmp.setPixel(x, y, Color.TRANSPARENT);
-                        }
+                    // Advanced: edge-connected flood fill with adaptive
+                    // tolerance + feathered alpha + halo removal. Interior
+                    // areas matching the background colour are protected.
+                    Bitmap argb = bmp.copy(Bitmap.Config.ARGB_8888, false);
+                    int w = argb.getWidth(), h = argb.getHeight();
+                    int[] px = new int[w * h];
+                    argb.getPixels(px, 0, w, 0, 0, w, h);
+                    BackgroundRemover.Result rr = BackgroundRemover.removeBackground(
+                            px, w, h, BackgroundRemover.Options.defaults());
+                    outBmp = Bitmap.createBitmap(rr.getPixels(), w, h, Bitmap.Config.ARGB_8888);
+                    bgNote[0] = rr.isBackgroundDetected()
+                            ? "أُزيلت الخلفية المتصلة بالحواف (" + Math.round(rr.getRemovedRatio() * 100) + "٪) بحواف ناعمة"
+                            : "لم نجد خلفية واضحة متصلة بالحواف، فبقيت الصورة كما هي دون تدمير";
                 } else {
                     int side = Math.min(bmp.getWidth(), bmp.getHeight());
                     outBmp = Bitmap.createBitmap(bmp, (bmp.getWidth() - side) / 2,
@@ -1704,7 +1718,7 @@ public class MainActivity extends Activity {
                 outBmp.compress(removeBg ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG, 85, bos);
                 String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
                 ui.post(() -> { try { s.put("img", b64); } catch (Exception e) {} refresh(); pushScene();
-                    toast(removeBg ? "أُزيلت الخلفية القريبة من لون الزاوية (أفضل مع خلفية موحدة)" : "قُصّت الصورة مربعًا"); });
+                    toast(removeBg ? bgNote[0] : "قُصّت الصورة مربعًا"); });
             } catch (Exception e) { toast("تعذر معالجة الصورة"); }
         });
     }
@@ -2077,6 +2091,8 @@ public class MainActivity extends Activity {
             Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
             try { startActivityForResult(i, 99); } catch (Exception e) { toast("لا كاميرا متاحة، أدخل الرمز يدويًا"); }
         }));
+        l.addView(bigBtn("Wi-Fi Direct: ابحث عن المرسل", v -> wifiDirectReceiver()));
+        l.addView(bigBtn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
         l.addView(bigBtn("رجوع", v -> showHome()));
         setContentView(l);
         searchSenderUi(false);
@@ -2663,11 +2679,10 @@ public class MainActivity extends Activity {
                                     .setTitle("فيديو كبير على هذه الشبكة")
                                     .setMessage(advice.arabic
                                             + "\n\nالإرسال كما هو آمن: أجزاء صغيرة وشريط تقدم واستئناف عند القطع، لكنه يأخذ وقتًا."
-                                            + "\nالنسخة الأخف تصل أسرع: اختر من معرضك نسخة " + advice.targetHeight
-                                            + "p إن وُجدت.")
+                                            + "\nأو اضغطه داخل التطبيق الآن إلى نسخة أخف تصل أسرع.")
                                     .setPositiveButton("أرسله كما هو", (d, w) ->
                                             io.execute(() -> { pushScene(); sendFile(f, "media.mp4"); }))
-                                    .setNegativeButton("أختار نسخة أخف", (d, w) -> pickFile(2))
+                                    .setNegativeButton("اضغطه داخل التطبيق ثم أرسله", (d, w) -> compressAndSend(f))
                                     .setNeutralButton("إلغاء", null)
                                     .show());
                             return;
@@ -2858,8 +2873,132 @@ public class MainActivity extends Activity {
     }
     void refresh() { ui.post(() -> { if (stage != null) stage.invalidate(); }); }
 
+
+    // ---------- Wi-Fi Direct (بديل دون نقطة اتصال) ----------
+    WifiDirect ensureWifi() {
+        if (wifi == null) wifi = new WifiDirect(this, new WifiDirect.Listener() {
+            @Override public void onPeersChanged(List<WifiDirect.Peer> peers) {
+                if (role != Role.RECEIVER || peers.isEmpty()) return;
+                String[] names = new String[peers.size()];
+                for (int i = 0; i < peers.size(); i++) names[i] = peers.get(i).displayName();
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("اختر جهاز المرسل")
+                        .setItems(names, (d, w) -> { if (wifi != null) wifi.connect(peers.get(w), 0); })
+                        .show();
+            }
+            @Override public void onGroupFormed(WifiDirect.GroupState state) {
+                if (state.isGroupOwner) {
+                    setStatus("قامت مجموعة Wi-Fi Direct وهذا الجهاز مالكها ✓ على المستقبل اختر هذا الجهاز ثم أدخل الرمز " + pairingCode);
+                    toast("مجموعة Wi-Fi Direct جاهزة — انتظر اتصال المستقبل");
+                } else {
+                    String host = state.clientConnectHost();
+                    if (host != null) {
+                        receiverIp = host;
+                        if (ipInput != null) ipInput.setText(host);
+                        if (discoverStatus != null) discoverStatus.setText(
+                                "اتصلنا عبر Wi-Fi Direct ✓ الآن أدخل رمز الستة أرقام واضغط «اتصل بالمرسل».");
+                    } else if (wifi != null) wifi.requestConnectionInfo();
+                }
+            }
+            @Override public void onGroupLost() { toast("انقطعت مجموعة Wi-Fi Direct"); }
+            @Override public void onInfo(String m) { toast(m); }
+            @Override public void onError(String m) { toast(m); }
+        });
+        return wifi;
+    }
+    boolean wifiPermissionOk() {
+        WifiDirect w = ensureWifi();
+        if (!w.isSupported()) { toast("هذا الجهاز لا يدعم Wi-Fi Direct، استخدم نقطة الاتصال"); return false; }
+        if (w.hasPermission()) return true;
+        toast(WifiDirect.permissionRationaleAr(Build.VERSION.SDK_INT));
+        requestPermissions(new String[]{w.requiredPermission()}, 77);
+        return false;
+    }
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] grants) {
+        super.onRequestPermissionsResult(req, perms, grants);
+        if (req != 77) return;
+        boolean ok = grants.length > 0 && grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (!ok) { toast("بدون الإذن لا يعمل Wi-Fi Direct، ويمكنك استخدام نقطة الاتصال"); return; }
+        if (role == Role.SENDER) wifiDirectSender();
+        else if (role == Role.RECEIVER) wifiDirectReceiver();
+    }
+    void wifiDirectSender() {
+        if (!wifiPermissionOk()) return;
+        wifiWanted = true;
+        ensureWifi().start();
+        // Sender stays group owner so the existing socket direction holds:
+        // receiver joins this group and connects to us on PORT as today.
+        ensureWifi().createGroup();
+        setStatus("ننشئ مجموعة Wi-Fi Direct… على المستقبل اضغط «Wi-Fi Direct: ابحث عن المرسل»");
+    }
+    void wifiDirectReceiver() {
+        if (!wifiPermissionOk()) return;
+        wifiWanted = true;
+        ensureWifi().start();
+        ensureWifi().startDiscovery();
+        if (discoverStatus != null) discoverStatus.setText("نبحث عبر Wi-Fi Direct… تأكد أن المرسل أنشأ المجموعة، ثم اختره من القائمة.");
+    }
+    void wifiDirectOff() {
+        wifiWanted = false;
+        if (wifi != null) { wifi.disconnect(); wifi.stopDiscovery(); }
+        toast("قُطع Wi-Fi Direct");
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        if (wifiWanted && wifi != null) wifi.start();
+    }
+    @Override protected void onPause() {
+        if (wifi != null) wifi.stop();
+        super.onPause();
+    }
+
+    // ---------- ضغط الفيديو داخل التطبيق ----------
+    void compressVideoUi() {
+        if (videoFile == null || !videoFile.exists()) { toast("اختر فيديو أولًا من «اختيار فيديو وإرساله»"); return; }
+        compressAndSend(videoFile);
+    }
+    void compressAndSend(File src) {
+        String[] labels = {"خفيفة — أسرع وصولًا", "متوسطة — توازن", "عالية — أوضح"};
+        VideoPlan.Quality[] qs = {VideoPlan.Quality.LIGHT, VideoPlan.Quality.MEDIUM, VideoPlan.Quality.HIGH};
+        new AlertDialog.Builder(this).setTitle("ضغط الفيديو داخل التطبيق")
+                .setItems(labels, (d, w) -> startCompress(src, qs[w]))
+                .setNegativeButton("إلغاء", null).show();
+    }
+    void startCompress(File src, VideoPlan.Quality quality) {
+        io.execute(() -> {
+            try {
+                VideoPlan.SourceInfo info = VideoCompressor.probe(src);
+                VideoPlan plan = VideoPlan.forQuality(info, quality);
+                File outFile = new File(getCacheDir(), "walibra_compressed.mp4");
+                ui.post(() -> showProgress("يضغط الفيديو…", 0, 100, false));
+                compressHandle = VideoCompressor.compress(src, outFile, plan,
+                        new VideoCompressor.Listener() {
+                    @Override public void onProgress(int percent) {
+                        if (percent >= 0) showProgress("يضغط الفيديو…", percent, 100, false);
+                    }
+                    @Override public void onSuccess(VideoCompressor.Result r) {
+                        hideProgress();
+                        videoFile = r.output;
+                        toast(r.copiedWithoutReencode
+                                ? "الفيديو خفيف أصلًا، سيُرسل كما هو"
+                                : "ضُغط الفيديو من " + (r.inputBytes / 1048576) + "MB إلى "
+                                        + Math.max(1, r.outputBytes / 1048576) + "MB — يُرسل الآن");
+                        io.execute(() -> { pushScene(); sendFile(r.output, "media.mp4"); });
+                    }
+                    @Override public void onError(String m) { hideProgress(); toast(m); }
+                    @Override public void onCancelled() { hideProgress(); toast("أُلغي ضغط الفيديو"); }
+                });
+            } catch (Exception e) {
+                hideProgress();
+                toast(e.getMessage() != null ? e.getMessage() : "تعذر ضغط الفيديو");
+            }
+        });
+    }
+
     @Override protected void onDestroy() {
         destroyed = true; role = Role.NONE;
+        if (compressHandle != null) compressHandle.cancel();
+        if (wifi != null) { wifi.disconnect(); wifi.close(); wifi = null; }
         beaconOn = false; discoveryOn = false; cancelSend = true;
         try { if (beaconSocket != null) beaconSocket.close(); } catch (Exception e) {}
         try { if (discoverySocket != null) discoverySocket.close(); } catch (Exception e) {}

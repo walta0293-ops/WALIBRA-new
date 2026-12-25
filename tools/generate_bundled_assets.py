@@ -48,6 +48,11 @@ def radial(center, edge, cx=0.5, cy=0.38, radius=0.85):
 
 def finish(img, name, label, grain=7, vignette=0.34, word=None,
            font="Amiri-Bold.ttf", word_color=(255, 255, 255, 26), word_y=0.30):
+    if word and not os.path.isfile(os.path.join(FONTS, font)):
+        # CI checkouts have no font pack (fonts are not in git); generate
+        # the background without its watermark word instead of crashing.
+        print("note: font %s absent, skipping watermark word" % font)
+        word = None
     if word:
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
