@@ -113,6 +113,17 @@ public final class MiniPython {
     public static final int MAX_VIRTUAL_FILES = 20;
     public static final int MAX_VIRTUAL_FILE_CHARS = 10000;
     public static final double MAX_VIRTUAL_SLEEP_SECONDS = 3600.0;
+    /**
+     * سقف الذاكرة التقديرية التراكمية للتخصيصات الكبيرة (نصوص/مجموعات/
+     * شرائح/تكرار) في تشغيل واحد: يمنع تجاوز الذاكرة بتخصيصات كثيرة
+     * كلٌّ منها دون حدّه الفردي (بند 17/18).
+     */
+    public static final long MAX_ESTIMATED_MEMORY_BYTES = 16L * 1024 * 1024;
+    /** سقف مجموع حروف لقطات التتبع المحفوظة. */
+    public static final int MAX_TRACE_CHARS = 2_000_000;
+    /** سقف عقد/عمق مفتاح مركّب (tuple متداخل) عند التجزئة/المعادلة. */
+    public static final int MAX_KEY_NODES = 20000;
+    public static final int MAX_KEY_DEPTH = 100;
     public static final long DEFAULT_RANDOM_SEED = 42L;
 
     private MiniPython() { }
@@ -328,6 +339,13 @@ public final class MiniPython {
         } catch (StackOverflowError e) {
             error = errorLine(new MiniError(0, "تجاوز حد عمق الاستدعاء (تكرار ذاتي عميق جدًا)"));
             appendLine(interp.out, error);
+        } catch (OutOfMemoryError e) {
+            // ملاذ أخير: حدود الذاكرة التقديرية يجب أن تسبق هذا، لكن لا
+            // نُسقط التطبيق إن أفلت تخصيص ما من الحساب.
+            error = errorLine(new MiniError(0,
+                    "تجاوز حد الذاكرة التقديرية المسموح ("
+                            + (MAX_ESTIMATED_MEMORY_BYTES / (1024 * 1024)) + " ميغابايت)"));
+            appendLine(interp.out, error);
         } catch (RuntimeException e) {
             error = errorLine(new MiniError(0, "خطأ داخلي غير متوقع في المفسر"));
             appendLine(interp.out, error);
@@ -472,6 +490,8 @@ public final class MiniPython {
         final long maxTimeMs;
         Env global;
         int steps = 0;
+        long estimatedBytes = 0;
+        int traceChars = 0;
         int callDepth = 0;
         int inputIdx = 0;
         int formatDepth = 0;
@@ -524,7 +544,20 @@ public final class MiniPython {
             if (steps > maxSteps) {
                 throw limitError(line, "تجاوز حد الخطوات المسموح (" + maxSteps + ")، ربما حلقة لا نهائية");
             }
-            if ((steps & 255) < Math.max(1, cost) && System.nanoTime() > deadlineNanos) {
+            if ((steps & 63) < Math.max(1, cost) && System.nanoTime() > deadlineNanos) {
+                throw limitError(line, "تجاوز حد الوقت المسموح (" + maxTimeMs + " مللي ثانية)");
+            }
+        }
+
+        /** حساب تخصيص تقديري قبل تنفيذه؛ يرمي حدًا قاتلًا عند تجاوز السقف. */
+        void chargeMemory(long bytes, int line) {
+            if (bytes <= 0) return;
+            estimatedBytes += bytes;
+            if (estimatedBytes > MAX_ESTIMATED_MEMORY_BYTES) {
+                throw limitError(line, "تجاوز حد الذاكرة التقديرية المسموح ("
+                        + (MAX_ESTIMATED_MEMORY_BYTES / (1024 * 1024)) + " ميغابايت)");
+            }
+            if (System.nanoTime() > deadlineNanos) {
                 throw limitError(line, "تجاوز حد الوقت المسموح (" + maxTimeMs + " مللي ثانية)");
             }
         }
@@ -554,7 +587,15 @@ public final class MiniPython {
                             ? out.substring(0, 4000) : out.toString();
                 }
                 step = new TraceStep(line, snapshotVars(this, env, false), outSoFar, callDepth);
-                if (trace.size() < MAX_TRACE_STEPS) trace.add(step);
+                int stepChars = outSoFar.length();
+                for (Map.Entry<String, String> en : step.variables().entrySet()) {
+                    stepChars += en.getKey().length() + en.getValue().length();
+                }
+                if (trace.size() < MAX_TRACE_STEPS
+                        && traceChars + stepChars <= MAX_TRACE_CHARS) {
+                    trace.add(step);
+                    traceChars += stepChars;
+                }
             }
             if (gate != null) {
                 long start = System.nanoTime();
@@ -1460,6 +1501,15 @@ public final class MiniPython {
 
     /** Canonical dict-key/set-element form: 1 == True == 1.0 in Python. */
     private static Object normalizeKey(Object v, int line) {
+        return normalizeKey(v, line, new int[]{0}, 0);
+    }
+
+    private static Object normalizeKey(Object v, int line, int[] nodeBudget, int depth) {
+        // بنية DAG متداخلة (t=(t,t) مرارًا) تنفجر أسيًا دون سقف عقد/عمق.
+        if (++nodeBudget[0] > MAX_KEY_NODES || depth > MAX_KEY_DEPTH) {
+            throw limitError(line, "تجاوز حد حجم المفتاح المركّب المسموح ("
+                    + MAX_KEY_NODES + " عقدة)");
+        }
         Object nativeKey = nativeNormalizeKey(v, line);
         if (nativeKey != NOT_HANDLED) return nativeKey;
         if (v == null || v instanceof String) return v;
@@ -1473,7 +1523,9 @@ public final class MiniPython {
         }
         if (v instanceof PyTuple) {
             List<Object> parts = new ArrayList<Object>();
-            for (Object e : ((PyTuple) v).items) parts.add(normalizeKey(e, line));
+            for (Object e : ((PyTuple) v).items) {
+                parts.add(normalizeKey(e, line, nodeBudget, depth + 1));
+            }
             return new TupleKey(parts);
         }
         if (v instanceof PyList || v instanceof PyDict || v instanceof PySet) {
@@ -1494,7 +1546,8 @@ public final class MiniPython {
                 for (DataclassField f : k.dataclassFields) {
                     if (!f.initVar) {
                         parts.add(normalizeKey(
-                                ((PyInstance) v).fields.get(f.name), line));
+                                ((PyInstance) v).fields.get(f.name), line,
+                                nodeBudget, depth + 1));
                     }
                 }
                 return new TupleKey(parts);
@@ -2309,14 +2362,19 @@ public final class MiniPython {
         Object nativeResult = nativeArithmetic(interp, op, a, b, line);
         if (nativeResult != NOT_HANDLED) return nativeResult;
         if ("+".equals(op) && a instanceof String && b instanceof String) {
+            int total = ((String) a).length() + ((String) b).length();
+            if (total > MAX_STRING_CHARS) {
+                throw limitError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
+            }
+            interp.chargeMemory(2L * total, line);
             String r = (String) a + (String) b;
-            checkStringLength(r, line);
             interp.step(line, 1 + r.length() / 100);
             return r;
         }
         if ("+".equals(op) && a instanceof PyList && b instanceof PyList) {
             int size = ((PyList) a).items.size() + ((PyList) b).items.size();
             checkCollectionSize(size, line);
+            interp.chargeMemory(24L * size, line);
             interp.step(line, size);
             PyList r = new PyList(((PyList) a).items);
             r.items.addAll(((PyList) b).items);
@@ -2325,6 +2383,7 @@ public final class MiniPython {
         if ("+".equals(op) && a instanceof PyTuple && b instanceof PyTuple) {
             int size = ((PyTuple) a).items.size() + ((PyTuple) b).items.size();
             checkCollectionSize(size, line);
+            interp.chargeMemory(24L * size, line);
             interp.step(line, size);
             List<Object> items = new ArrayList<Object>(((PyTuple) a).items);
             items.addAll(((PyTuple) b).items);
@@ -2458,8 +2517,9 @@ public final class MiniPython {
             if (n > MAX_STRING_CHARS || s.length() * n > MAX_STRING_CHARS) {
                 throw limitError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
             }
+            interp.chargeMemory(2L * s.length() * n, line);
             interp.step(line, 1 + (int) (s.length() * n) / 100);
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder((int) (s.length() * n));
             for (long i = 0; i < n; i++) sb.append(s);
             return sb.toString();
         }
@@ -2471,8 +2531,9 @@ public final class MiniPython {
         if (size > MAX_COLLECTION_SIZE) {
             throw limitError(line, "تجاوز حد حجم المجموعة المسموح (" + MAX_COLLECTION_SIZE + " عنصر)");
         }
+        interp.chargeMemory(24L * size, line);
         interp.step(line, (int) size);
-        List<Object> out = new ArrayList<Object>();
+        List<Object> out = new ArrayList<Object>((int) size);
         for (long i = 0; i < n; i++) out.addAll(items);
         return seq instanceof PyList ? new PyList(out) : new PyTuple(out);
     }
@@ -2525,6 +2586,20 @@ public final class MiniPython {
             }
             char conv = fmt.charAt(j);
             Object v = args.get(argIdx++);
+            // عرض الحقل: رقم في المواصفة؛ سقف صلب قبل أي حشو.
+            int width = 0;
+            boolean leftAlign = false;
+            for (int k = 0; k < spec.length(); k++) {
+                char sc = spec.charAt(k);
+                if (sc == '-') leftAlign = true;
+                else if (sc >= '0' && sc <= '9') {
+                    width = width * 10 + (sc - '0');
+                    if (width > MAX_STRING_CHARS) {
+                        throw limitError(line, "تجاوز حد طول النص المسموح ("
+                                + MAX_STRING_CHARS + " حرف)");
+                    }
+                } else if (sc == '.') break;
+            }
             String piece;
             if (conv == 's') piece = format(interp, v, line);
             else if (conv == 'r') piece = repr(interp, v, line);
@@ -2537,6 +2612,14 @@ public final class MiniPython {
             } else {
                 throw new MiniError(line, "ValueError", "تنسيق %" + conv + " غير مدعوم");
             }
+            if (piece.length() < width) {
+                StringBuilder padded = new StringBuilder(width);
+                if (leftAlign) padded.append(piece);
+                for (int k = piece.length(); k < width; k++) padded.append(' ');
+                if (!leftAlign) padded.append(piece);
+                piece = padded.toString();
+            }
+            interp.chargeMemory(2L * piece.length(), line);
             sb.append(piece);
             if (sb.length() > MAX_STRING_CHARS) {
                 throw limitError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
@@ -3096,8 +3179,11 @@ public final class MiniPython {
         if (nativeSlice != NOT_HANDLED) return nativeSlice;
         if (obj instanceof String) {
             int[] cps = ((String) obj).codePoints().toArray();
-            StringBuilder sb = new StringBuilder();
-            for (int i : sliceIndices(cps.length, start, stop, step, line)) {
+            List<Integer> indices = sliceIndices(cps.length, start, stop, step, line);
+            interp.chargeMemory(2L * indices.size() + 4L * cps.length, line);
+            interp.step(line, 1 + indices.size() / 100);
+            StringBuilder sb = new StringBuilder(indices.size());
+            for (int i : indices) {
                 sb.appendCodePoint(cps[i]);
             }
             return sb.toString();
@@ -3108,6 +3194,7 @@ public final class MiniPython {
             for (int i : sliceIndices(items.size(), start, stop, step, line)) {
                 r.items.add(items.get(i));
             }
+            interp.chargeMemory(24L * r.items.size(), line);
             interp.step(line, Math.max(1, r.items.size()));
             return r;
         }
@@ -3117,6 +3204,8 @@ public final class MiniPython {
             for (int i : sliceIndices(items.size(), start, stop, step, line)) {
                 out.add(items.get(i));
             }
+            interp.chargeMemory(24L * out.size(), line);
+            interp.step(line, Math.max(1, out.size()));
             return new PyTuple(out);
         }
         if (obj instanceof PyRange) {
@@ -4397,6 +4486,7 @@ public final class MiniPython {
             noKwargs(name, kwargs, line);
             needArgs(name, args, 1, line);
             checkCollectionSize(items.size() + 1, line);
+            interp.chargeMemory(24, line);
             items.add(args.get(0));
             return null;
         }
@@ -4405,6 +4495,7 @@ public final class MiniPython {
             needArgs(name, args, 1, line);
             List<Object> extra = materialize(interp, args.get(0), line);
             checkCollectionSize(items.size() + extra.size(), line);
+            interp.chargeMemory(24L * extra.size(), line);
             items.addAll(extra);
             return null;
         }
@@ -4415,6 +4506,7 @@ public final class MiniPython {
             int i = idx < 0 ? (int) Math.max(0, idx + items.size())
                     : (int) Math.min(idx, items.size());
             checkCollectionSize(items.size() + 1, line);
+            interp.chargeMemory(24, line);
             items.add(i, args.get(1));
             return null;
         }
@@ -4795,6 +4887,7 @@ public final class MiniPython {
                     throw limitError(line, "تجاوز حد طول النص المسموح (" + MAX_STRING_CHARS + " حرف)");
                 }
             }
+            interp.chargeMemory(2L * sb.length(), line);
             return sb.toString();
         }
         if ("replace".equals(name)) {
@@ -6030,6 +6123,7 @@ public final class MiniPython {
                 } else if ("set".equals(kind)) {
                     setOut.add(valueExpr.eval(interp, local), line);
                 } else {
+                    interp.chargeMemory(24, line);
                     listOut.add(valueExpr.eval(interp, local));
                     checkCollectionSize(listOut.size(), line);
                 }

@@ -2,10 +2,15 @@ package com.walibra.local;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Pure-Java logic for easy pairing and hang-free media transfer.
@@ -33,16 +38,85 @@ public final class TransferEngine {
     public static final int WINDOW_CHUNKS = 4;
     public static final int MIN_CHUNK = 64 * 1024;
     public static final int MAX_CHUNK = 384 * 1024;
+    /** Legacy pairing code length; still accepted, no longer generated. */
+    public static final int LEGACY_CODE_DIGITS = 6;
+    /** Pairing code length new pairings should generate. */
+    public static final int STRONG_CODE_DIGITS = 8;
+    /** Wait for the receiver's resume offset before starting at zero. */
+    public static final long RESUME_ACK_TIMEOUT_MS = 3000;
+    /** No ack progress for this long while sending = stalled transfer. */
+    public static final long ACK_STALL_TIMEOUT_MS = 15000;
+    /** No chunk progress for this long while receiving = stalled. */
+    public static final long RECEIVE_STALL_TIMEOUT_MS = 20000;
+    /** Socket read timeout for one frame; a peer may not hang us forever. */
+    public static final long FRAME_READ_TIMEOUT_MS = 30000;
+    /** TCP connect timeout when probing/connecting to the sender. */
+    public static final long CONNECT_TIMEOUT_MS = 5000;
+    /** Beacon lifetime; older beacons are replay and must be ignored. */
+    public static final long BEACON_TTL_MS = 30000;
+    /** Allowed clock difference between the two phones for beacons/QR. */
+    public static final long CLOCK_SKEW_MS = 120000;
+
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private TransferEngine() {}
 
     // ---------- pairing input validation (simple Arabic) ----------
+    /**
+     * Accepts the legacy 6-digit code and the stronger 8-digit code, so
+     * the sender can start generating 8 digits without the receiver's
+     * input validation rejecting it. ASCII digits only.
+     */
     public static boolean isValidCode(String code) {
         if (code == null) return false;
         String c = code.trim();
-        if (c.length() != 6) return false;
-        for (int i = 0; i < c.length(); i++) if (!Character.isDigit(c.charAt(i))) return false;
+        if (c.length() != LEGACY_CODE_DIGITS && c.length() != STRONG_CODE_DIGITS) {
+            return false;
+        }
+        for (int i = 0; i < c.length(); i++) {
+            char ch = c.charAt(i);
+            if (ch < '0' || ch > '9') return false;
+        }
         return true;
+    }
+
+    /** True for codes new pairings should use: 8 digits or a QR secret. */
+    public static boolean isStrongCode(String code) {
+        if (code == null) return false;
+        String c = code.trim();
+        if (c.length() == STRONG_CODE_DIGITS) return isValidCode(c);
+        if (c.length() < 10) return false;
+        for (int i = 0; i < c.length(); i++) {
+            char ch = c.charAt(i);
+            boolean ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= 'a' && ch <= 'z') || ch == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /**
+     * New pairing code: 8 digits from SecureRandom (10^8 possibilities,
+     * 100x the legacy 6-digit space). Display it grouped, e.g. 1234 5678,
+     * but compare/store it without spaces.
+     */
+    public static String generatePairingCode() {
+        return String.format(Locale.ROOT, "%08d", RANDOM.nextInt(100_000_000));
+    }
+
+    /**
+     * High-entropy secret for the QR path, where nobody types it:
+     * 20 Crockford-base32 characters, about 100 bits. A QR carrying this
+     * instead of a digit code makes offline guessing infeasible; the
+     * digit code remains only for manual entry.
+     */
+    public static String generateQrSecret() {
+        final char[] alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ".toCharArray();
+        byte[] raw = new byte[20];
+        RANDOM.nextBytes(raw);
+        StringBuilder sb = new StringBuilder(20);
+        for (byte b : raw) sb.append(alphabet[b & 31]);
+        return sb.toString();
     }
 
     public static boolean isValidIpv4(String ip) {
@@ -69,11 +143,19 @@ public final class TransferEngine {
             case "noroute":
                 return "لا طريق إلى المرسل. صِل هذا الجهاز بنقطة اتصال الهاتف الآخر أو بالواي فاي نفسه، ثم حاول من جديد.";
             case "rejected":
-                return "رُفض الاقتران. صحّح رمز الستة أرقام كما يظهر على المرسل، ثم حاول من جديد.";
+                return "رُفض الاقتران. صحّح الرمز كما يظهر على المرسل، ثم حاول من جديد.";
             case "badcode":
-                return "الرمز ستة أرقام فقط، كما يظهر على شاشة المرسل.";
+                return "الرمز أرقام فقط كما يظهر على شاشة المرسل، دون مسافات.";
             case "badip":
                 return "العنوان غير صحيح. اضغط «ابحث عن المرسل تلقائيًا» أو انسخ العنوان من شاشة المرسل.";
+            case "stalled":
+                return "توقف النقل ولم يصل تأكيد جديد. ما وصل محفوظ وسيُستأنف من حيث توقف، أو اضغط «حاول من جديد».";
+            case "hash":
+                return "وصل جزء تالف من الملف ورُفض. سيُعاد إرساله وحده، أو اضغط «حاول من جديد».";
+            case "expired":
+                return "انتهت صلاحية رمز الاقتران أو صورته. اعرض رمزًا جديدًا على المرسل ثم امسحه أو أدخله من جديد.";
+            case "revoked":
+                return "انتهت جلسة الاقتران السابقة. اقترن من جديد بالرمز الظاهر على المرسل ووافق على الاتصال.";
             default:
                 return "انقطع الاتصال. سنحاول وحدنا من جديد، أو اضغط «حاول من جديد».";
         }
@@ -88,9 +170,11 @@ public final class TransferEngine {
 
     // ---------- discovery ----------
     /**
-     * Beacon payload. Deliberately carries only host+port: the pairing
-     * code must never be broadcast, so finding the sender is automatic
-     * but pairing still needs the code/QR and the sender's approval.
+     * Legacy v1 beacon payload: host+port only, unauthenticated and with
+     * no expiry, so it can be forged or replayed by anyone on the
+     * network. Kept for compatibility; new code must use
+     * {@link #beaconPayloadV2} or {@link #beaconPayloadAuthenticated}
+     * and treat every beacon as a hint, never as trust.
      */
     public static String beaconPayload(String host, int port) {
         return "WALIBRA1 " + host + " " + port;
@@ -106,6 +190,116 @@ public final class TransferEngine {
             if (port < 1 || port > 65535) return null;
         } catch (NumberFormatException e) { return null; }
         return new String[]{p[1], p[2]};
+    }
+
+    /** Parsed v2 beacon. {@code authenticated} is true only after MAC check. */
+    public static final class Beacon {
+        public final String host;
+        public final int port;
+        public final String sessionId;
+        public final long issuedAtMs;
+        public final long expiresAtMs;
+        public final boolean authenticated;
+        Beacon(String h, int p, String sid, long iat, long exp, boolean auth) {
+            host = h; port = p; sessionId = sid;
+            issuedAtMs = iat; expiresAtMs = exp; authenticated = auth;
+        }
+    }
+
+    /**
+     * V2 beacon: host+port plus the pairing session id and an expiry, so
+     * a recorded beacon cannot be replayed later to lure the receiver to
+     * a stale address. It is still only a discovery hint: anyone on the
+     * network can forge one, so pairing must still require the code/QR
+     * and the sender's approval, and the receiver must never auto-trust
+     * or auto-connect from a beacon alone. When the receiver scanned the
+     * QR, it should also require {@code sessionId} to match the QR's.
+     * Never put the pairing code, or anything fast-derived from it, in a
+     * beacon: a broadcast MAC keyed by a 6-digit code is a cheap offline
+     * guessing oracle.
+     */
+    public static String beaconPayloadV2(String host, int port, String sessionId,
+                                         long issuedAtMs) {
+        return "WALIBRA2 " + host + " " + port + " " + sessionId + " "
+                + issuedAtMs + " " + (issuedAtMs + BEACON_TTL_MS);
+    }
+
+    /**
+     * Authenticated beacon for receivers that already hold a
+     * high-entropy session secret (for example the QR salt): appends a
+     * truncated HMAC-SHA256 over the whole payload. The secret must be
+     * high-entropy; never pass the digit code here.
+     */
+    public static String beaconPayloadAuthenticated(String host, int port,
+                                                    String sessionId, long issuedAtMs,
+                                                    byte[] sessionSecret) {
+        String base = beaconPayloadV2(host, port, sessionId, issuedAtMs);
+        return base + " " + beaconMacHex(base, sessionSecret);
+    }
+
+    /** Parses a v2 beacon; null when malformed, expired, or from the future. */
+    public static Beacon parseBeaconV2(String payload, long nowMs) {
+        String[] p = payload == null ? null : payload.trim().split("\\s+");
+        if (p == null || (p.length != 6 && p.length != 7)
+                || !"WALIBRA2".equals(p[0]) || !isValidIpv4(p[1])
+                || p[3].isEmpty() || p[3].length() > 64) {
+            return null;
+        }
+        try {
+            int port = Integer.parseInt(p[2]);
+            long issued = Long.parseLong(p[4]);
+            long expires = Long.parseLong(p[5]);
+            if (port < 1 || port > 65535 || expires <= issued
+                    || expires - issued > BEACON_TTL_MS + CLOCK_SKEW_MS
+                    || nowMs > expires + CLOCK_SKEW_MS
+                    || issued > nowMs + CLOCK_SKEW_MS) {
+                return null;
+            }
+            return new Beacon(p[1], port, p[3], issued, expires, false);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Parses and MAC-verifies an authenticated beacon. Returns null on
+     * any mismatch; the returned beacon has {@code authenticated=true}.
+     */
+    public static Beacon parseBeaconAuthenticated(String payload, byte[] sessionSecret,
+                                                  long nowMs) {
+        if (payload == null || sessionSecret == null || sessionSecret.length < 16) {
+            return null;
+        }
+        String trimmed = payload.trim();
+        int split = trimmed.lastIndexOf(' ');
+        if (split <= 0) return null;
+        String base = trimmed.substring(0, split);
+        String presentedMac = trimmed.substring(split + 1);
+        String expectedMac = beaconMacHex(base, sessionSecret);
+        if (!constantTimeEqualsHex(expectedMac, presentedMac)) return null;
+        Beacon b = parseBeaconV2(base, nowMs);
+        if (b == null) return null;
+        return new Beacon(b.host, b.port, b.sessionId, b.issuedAtMs,
+                b.expiresAtMs, true);
+    }
+
+    private static String beaconMacHex(String base, byte[] sessionSecret) {
+        if (sessionSecret == null || sessionSecret.length < 16) {
+            throw new IllegalArgumentException(
+                    "beacon secret must be at least 16 high-entropy bytes");
+        }
+        try {
+            byte[] key = MessageDigest.getInstance("SHA-256").digest(concat(
+                    "WALIBRA/v2/beacon-key".getBytes(StandardCharsets.US_ASCII),
+                    sessionSecret));
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            byte[] tag = mac.doFinal(base.getBytes(StandardCharsets.UTF_8));
+            Arrays.fill(key, (byte) 0);
+            return toHex(Arrays.copyOf(tag, 16));
+        } catch (Exception e) {
+            throw new IllegalStateException("HMAC-SHA256 unavailable", e);
+        }
     }
 
     /**
@@ -196,6 +390,250 @@ public final class TransferEngine {
         } catch (Exception e) {
             return Long.toHexString(size * 31 + modifiedMs);
         }
+    }
+
+    /**
+     * File identity bound to the full content hash, so a .part file is
+     * only ever resumed for byte-identical content. Prefer this over
+     * {@link #fileId}, whose name/size/mtime can collide across versions.
+     */
+    public static String fileIdV2(String name, long size, String sha256Hex) {
+        if (sha256Hex == null || sha256Hex.length() != 64) {
+            throw new IllegalArgumentException("full SHA-256 hex required");
+        }
+        return "v2:" + size + ":" + sha256Hex.toLowerCase(Locale.ROOT);
+    }
+
+    // ---------- integrity: SHA-256 per chunk and per file ----------
+    /** SHA-256 of {@code data} as lowercase hex. */
+    public static String sha256Hex(byte[] data) {
+        return sha256Hex(data, 0, data == null ? 0 : data.length);
+    }
+
+    /** SHA-256 of a slice as lowercase hex; this is the chunk digest. */
+    public static String sha256Hex(byte[] data, int offset, int length) {
+        if (data == null || offset < 0 || length < 0
+                || offset + length > data.length) {
+            throw new IllegalArgumentException("invalid digest slice");
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(data, offset, length);
+            return toHex(md.digest());
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /** Constant-time comparison of two hex digests (case-insensitive). */
+    public static boolean constantTimeEqualsHex(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(
+                a.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII),
+                b.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    /**
+     * Incremental SHA-256 for the contiguous prefix received so far (or
+     * sent so far). {@link #hex()} snapshots without disturbing the
+     * running digest, so an ack can carry the prefix digest at its
+     * offset and the sender can verify the receiver holds exactly the
+     * bytes it sent, not merely the same count.
+     */
+    public static final class DigestTracker {
+        private final MessageDigest digest;
+        private long bytes;
+        public DigestTracker() {
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (Exception e) {
+                throw new IllegalStateException("SHA-256 unavailable", e);
+            }
+        }
+        public synchronized void update(byte[] data, int offset, int length) {
+            if (length <= 0) return;
+            digest.update(data, offset, length);
+            bytes += length;
+        }
+        public synchronized long bytes() { return bytes; }
+        public synchronized String hex() {
+            try {
+                return toHex(((MessageDigest) digest.clone()).digest());
+            } catch (CloneNotSupportedException e) {
+                throw new IllegalStateException("SHA-256 not cloneable", e);
+            }
+        }
+    }
+
+    /**
+     * Receiver-side tracker that verifies every chunk's SHA-256 before
+     * accepting it. A chunk whose digest does not match is rejected
+     * whole (return -1) and the contiguous offset does not move, so
+     * corrupted or substituted bytes can never enter the .part file or
+     * be acknowledged. Overlaps are trimmed exactly as in
+     * {@link ResumeTracker}; the digest always covers the chunk as sent.
+     */
+    public static final class VerifiedResumeTracker {
+        private final ResumeTracker resume;
+        private final DigestTracker prefix;
+        public VerifiedResumeTracker(long total, long alreadyHave) {
+            this(total, alreadyHave, new DigestTracker());
+        }
+        /**
+         * Resume form: {@code prefixOfExisting} must already contain the
+         * SHA-256 state of the {@code alreadyHave} bytes on disk (hash
+         * the .part prefix before constructing), otherwise ack digests
+         * cover only this run and will not match the sender's prefix.
+         */
+        public VerifiedResumeTracker(long total, long alreadyHave,
+                                     DigestTracker prefixOfExisting) {
+            this.resume = new ResumeTracker(total, alreadyHave);
+            this.prefix = prefixOfExisting == null
+                    ? new DigestTracker() : prefixOfExisting;
+        }
+        /**
+         * Returns bytes to write from {@code data} (the tail of the
+         * chunk), 0 for a gap/duplicate, or -1 when the chunk digest
+         * does not match {@code expectedSha256Hex} (reject and re-ack
+         * the current offset so the sender resends).
+         */
+        public synchronized int acceptVerified(long offset, byte[] data,
+                                               String expectedSha256Hex) {
+            if (data == null || expectedSha256Hex == null) return -1;
+            if (!constantTimeEqualsHex(sha256Hex(data), expectedSha256Hex)) {
+                return -1;
+            }
+            int write = resume.accept(offset, data.length);
+            if (write > 0) {
+                prefix.update(data, data.length - write, write);
+            }
+            return write;
+        }
+        public synchronized long contiguous() { return resume.contiguous(); }
+        public synchronized boolean isComplete() { return resume.isComplete(); }
+        /** Digest of the verified contiguous prefix accepted in this run. */
+        public synchronized String prefixSha256Hex() { return prefix.hex(); }
+        /** Ack binding file id, contiguous offset, and prefix digest. */
+        public synchronized Ack ack(String fileId) {
+            return new Ack(fileId, resume.contiguous(), prefix.hex());
+        }
+    }
+
+    /**
+     * One file acknowledgement: which file, how many contiguous bytes,
+     * and the SHA-256 of that prefix. An ack that names another file,
+     * claims bytes never sent, goes backwards, or carries the wrong
+     * digest must not release the sender's window.
+     */
+    public static final class Ack {
+        public final String fileId;
+        public final long offset;
+        public final String sha256Hex;
+        public Ack(String fileId, long offset, String sha256Hex) {
+            this.fileId = fileId == null ? "" : fileId;
+            this.offset = offset;
+            this.sha256Hex = sha256Hex == null ? ""
+                    : sha256Hex.trim().toLowerCase(Locale.ROOT);
+        }
+        /** Wire form for a JSON string field: {@code id|offset|sha256hex}. */
+        public String encode() {
+            return fileId + "|" + offset + "|" + sha256Hex;
+        }
+        /** Parses {@link #encode()}; null when malformed. */
+        public static Ack decode(String text) {
+            if (text == null) return null;
+            String[] p = text.trim().split("\\|", -1);
+            if (p.length != 3 || p[0].isEmpty() || p[2].length() != 64) {
+                return null;
+            }
+            try {
+                long off = Long.parseLong(p[1]);
+                if (off < 0) return null;
+                for (int i = 0; i < p[2].length(); i++) {
+                    char c = p[2].charAt(i);
+                    boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                            || (c >= 'A' && c <= 'F');
+                    if (!hex) return null;
+                }
+                return new Ack(p[0], off, p[2]);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        /**
+         * Sender-side validation: same file, offset within what was
+         * actually sent, not behind the last accepted ack, and the
+         * prefix digest matches the sender's own digest at that offset
+         * (pass null digest only for a legacy peer, accepting the weaker
+         * offset-only check explicitly).
+         */
+        public boolean isValidFor(String expectedFileId, long sentBytes,
+                                  long lastAckedOffset,
+                                  String expectedPrefixSha256Hex) {
+            if (!fileId.equals(expectedFileId)) return false;
+            if (offset < 0 || offset > sentBytes || offset < lastAckedOffset) {
+                return false;
+            }
+            return expectedPrefixSha256Hex == null
+                    || constantTimeEqualsHex(sha256Hex, expectedPrefixSha256Hex);
+        }
+    }
+
+    // ---------- stall detection / deadlines ----------
+    /**
+     * Detects a transfer that stopped making progress so the caller can
+     * fail over to resume/retry instead of hanging forever. Feed every
+     * ack (sender) or accepted chunk (receiver) to {@link #onProgress};
+     * poll {@link #isStalled} from the wait loop. Progress means the
+     * byte count actually increased; repeated acks of the same offset
+     * do not reset the clock.
+     */
+    public static final class StallDetector {
+        private final long timeoutMs;
+        private long lastProgressBytes;
+        private long lastProgressMs;
+        private boolean started;
+        public StallDetector(long timeoutMs) {
+            if (timeoutMs <= 0) throw new IllegalArgumentException("timeout required");
+            this.timeoutMs = timeoutMs;
+        }
+        public synchronized void start(long initialBytes, long nowMs) {
+            lastProgressBytes = initialBytes;
+            lastProgressMs = nowMs;
+            started = true;
+        }
+        public synchronized void onProgress(long bytes, long nowMs) {
+            if (!started || bytes > lastProgressBytes) {
+                lastProgressBytes = bytes;
+                lastProgressMs = nowMs;
+                started = true;
+            }
+        }
+        public synchronized boolean isStalled(long nowMs) {
+            return started && nowMs - lastProgressMs > timeoutMs;
+        }
+        public synchronized long remainingMs(long nowMs) {
+            if (!started) return timeoutMs;
+            return Math.max(0, timeoutMs - (nowMs - lastProgressMs));
+        }
+        public synchronized long lastProgressBytes() { return lastProgressBytes; }
+    }
+
+    /** True when {@code nowMs} is past {@code startMs + timeoutMs}. */
+    public static boolean deadlineExceeded(long startMs, long timeoutMs, long nowMs) {
+        return nowMs - startMs > timeoutMs;
+    }
+
+    static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format(Locale.ROOT, "%02x", b));
+        return sb.toString();
+    }
+
+    static byte[] concat(byte[] a, byte[] b) {
+        byte[] out = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
     }
 
     // ---------- progress ----------

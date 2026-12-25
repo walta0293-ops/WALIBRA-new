@@ -10,7 +10,7 @@ overwrites only the generated folders + bundled-manifest.json.
 Usage:  python3 tools/generate_bundled_assets.py
 Needs:  Pillow + numpy (build-time only; the APK needs nothing).
 """
-import json, math, os, random, struct, wave
+import json, math, os, random, struct, wave, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -49,9 +49,12 @@ def radial(center, edge, cx=0.5, cy=0.38, radius=0.85):
 def finish(img, name, label, grain=7, vignette=0.34, word=None,
            font="Amiri-Bold.ttf", word_color=(255, 255, 255, 26), word_y=0.30):
     if word and not os.path.isfile(os.path.join(FONTS, font)):
-        # CI checkouts have no font pack (fonts are not in git); generate
-        # the background without its watermark word instead of crashing.
-        print("note: font %s absent, skipping watermark word" % font)
+        # CI checkouts may have no font pack (fonts are not in git);
+        # generate the background without its watermark word instead of
+        # crashing, but say so loudly: the result is NOT the full pack
+        # and tools/verify_assets.py (full mode) will fail the build.
+        print("WARNING INCOMPLETE: font %s absent, skipping watermark "
+              "word; full-pack verification will fail" % font)
         word = None
     if word:
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -71,7 +74,11 @@ def finish(img, name, label, grain=7, vignette=0.34, word=None,
         arr *= (1 - mask[:, :, None])
         img = Image.fromarray(arr.astype("uint8")).convert("RGBA")
     if grain:
-        rng = np.random.default_rng(abs(hash(name)) % 99991)
+        # Stable seed: Python's hash() is randomised per process
+        # (PYTHONHASHSEED), which made the grain -- and thus every
+        # background JPG -- differ on each run despite the fixed-seed
+        # claim. crc32 of the name is identical on every run/machine.
+        rng = np.random.default_rng(zlib.crc32(name.encode("utf-8")) % 99991)
         arr = np.asarray(img.convert("RGB")).astype(int)
         arr += rng.integers(-grain, grain + 1, (H, W, 1))
         img = Image.fromarray(np.clip(arr, 0, 255).astype("uint8"))

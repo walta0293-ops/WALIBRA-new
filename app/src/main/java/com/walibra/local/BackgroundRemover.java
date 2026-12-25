@@ -51,6 +51,8 @@ public final class BackgroundRemover {
     public static final int MAX_PIXELS = 4_194_304;
     /** أقصى نصف قطر تنعيم حواف. */
     public static final int MAX_FEATHER_RADIUS = 3;
+    /** سقف ذروة الذاكرة التقديرية؛ يُرفض ما فوقه قبل أي تخصيص. */
+    public static final long MAX_PEAK_BYTES = 64L * 1024 * 1024;
 
     private BackgroundRemover() { }
 
@@ -176,10 +178,51 @@ public final class BackgroundRemover {
         public double getBorderSmoothFraction() { return borderSmoothFraction; }
     }
 
-    /** تقدير ذروة الذاكرة بالبايت لصورة بهذه الأبعاد (شاملًا المدخل والمخرج). */
+    /**
+     * تقدير ذروة الذاكرة بالبايت لصورة بهذه الأبعاد (شاملًا المدخل والمخرج).
+     * يتشبّع عند Long.MAX_VALUE لأبعاد مصطنعة بدل أن يفيض لقيمة سالبة.
+     */
     public static long estimatePeakBytes(int width, int height) {
         if (width <= 0 || height <= 0) return 0;
-        return 14L * width * height + 65_536L;
+        long pixels = (long) width * height;
+        if (pixels > (Long.MAX_VALUE - 65_536L) / 14L) return Long.MAX_VALUE;
+        return 14L * pixels + 65_536L;
+    }
+
+    /** هل الأبعاد ضمن حدود الأمان؟ افحص قبل تخصيص مصفوفة البكسلات أصلًا. */
+    public static boolean fitsLimits(int width, int height) {
+        return width > 0 && height > 0
+                && width <= MAX_DIMENSION && height <= MAX_DIMENSION
+                && (long) width * height <= MAX_PIXELS
+                && estimatePeakBytes(width, height) <= MAX_PEAK_BYTES;
+    }
+
+    /**
+     * يرمي IllegalArgumentException إن تجاوزت الأبعاد حدود الأمان.
+     * على المستدعي استدعاؤه قبل فكّ الصورة/تخصيص البكسلات وتصغيرها أولًا.
+     */
+    public static void validateDimensions(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException(
+                    "width/height must be positive: " + width + "x" + height);
+        }
+        if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
+            throw new IllegalArgumentException(
+                    "dimension exceeds " + MAX_DIMENSION + ": " + width + "x" + height
+                            + " (downscale first)");
+        }
+        long pixels = (long) width * height;
+        if (pixels > MAX_PIXELS) {
+            throw new IllegalArgumentException(
+                    "image too large: " + pixels + " pixels > " + MAX_PIXELS
+                            + " (downscale first)");
+        }
+        long peak = estimatePeakBytes(width, height);
+        if (peak > MAX_PEAK_BYTES) {
+            throw new IllegalArgumentException(
+                    "estimated peak memory " + peak + " > " + MAX_PEAK_BYTES
+                            + " (downscale first)");
+        }
     }
 
     /** إزالة بخيارات افتراضية. */
@@ -368,21 +411,9 @@ public final class BackgroundRemover {
 
     private static void validate(int[] argb, int width, int height) {
         if (argb == null) throw new IllegalArgumentException("argb == null");
-        if (width <= 0 || height <= 0) {
-            throw new IllegalArgumentException(
-                    "width/height must be positive: " + width + "x" + height);
-        }
-        if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-            throw new IllegalArgumentException(
-                    "dimension exceeds " + MAX_DIMENSION + ": " + width + "x" + height
-                            + " (downscale first)");
-        }
+        // كل حدود الأبعاد/الذاكرة قبل أي تخصيص داخل الإزالة.
+        validateDimensions(width, height);
         long pixels = (long) width * height;
-        if (pixels > MAX_PIXELS) {
-            throw new IllegalArgumentException(
-                    "image too large: " + pixels + " pixels > " + MAX_PIXELS
-                            + " (downscale first)");
-        }
         if (argb.length != pixels) {
             throw new IllegalArgumentException(
                     "argb length " + argb.length + " != width*height " + pixels);

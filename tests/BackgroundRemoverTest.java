@@ -43,6 +43,11 @@ public class BackgroundRemoverTest {
         check(name, threw);
     }
 
+    private static boolean fitsQuietly(int w, int h) {
+        try { BackgroundRemover.validateDimensions(w, h); return true; }
+        catch (RuntimeException e) { return false; }
+    }
+
     private static int[] filled(int w, int h, int color) {
         int[] img = new int[w * h];
         Arrays.fill(img, color);
@@ -264,6 +269,27 @@ public class BackgroundRemoverTest {
                 BackgroundRemover.estimatePeakBytes(100, 100) > 0
                         && BackgroundRemover.estimatePeakBytes(200, 200)
                                 > BackgroundRemover.estimatePeakBytes(100, 100));
+        // --- بند 18: حدود ذاكرة حقيقية قبل التخصيص ---
+        check("peak estimate saturates, never overflows negative",
+                BackgroundRemover.estimatePeakBytes(Integer.MAX_VALUE, Integer.MAX_VALUE)
+                        == Long.MAX_VALUE);
+        check("fitsLimits accepts max pixels, rejects beyond",
+                BackgroundRemover.fitsLimits(2048, 2048)
+                        && !BackgroundRemover.fitsLimits(2049, 2048)
+                        && !BackgroundRemover.fitsLimits(
+                                BackgroundRemover.MAX_DIMENSION + 1, 1)
+                        && !BackgroundRemover.fitsLimits(0, 100)
+                        && !BackgroundRemover.fitsLimits(Integer.MAX_VALUE, 2));
+        check("peak at max pixels within peak cap",
+                BackgroundRemover.estimatePeakBytes(2048, 2048)
+                        <= BackgroundRemover.MAX_PEAK_BYTES);
+        checkThrows("validateDimensions rejects oversized before allocation",
+                () -> BackgroundRemover.validateDimensions(4096, 4096));
+        checkThrows("validateDimensions rejects crafted huge dims",
+                () -> BackgroundRemover.validateDimensions(
+                        Integer.MAX_VALUE, Integer.MAX_VALUE));
+        check("validateDimensions accepts ordinary photo size",
+                fitsQuietly(1920, 1080));
 
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");

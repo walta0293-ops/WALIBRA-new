@@ -10,6 +10,18 @@ import java.util.regex.Pattern;
  * Host-side integrity test for the offline content pack bundled in the
  * APK (fonts, backgrounds, effects, sounds, examples, libraries).
  * Run from the project root: java -cp build/test-classes BundledAssetsTest
+ *
+ * Default mode is STRICT full-pack: all 39 fonts, 40 backgrounds,
+ * 12 effects, 45 sounds, 20 examples, 4 libraries, the 112-entry
+ * bundled manifest and the license inventory must be present, or the
+ * test fails. There is no silent skip when the font pack is absent
+ * (e.g. a git checkout without the binary fonts).
+ *
+ * WALIBRA_ASSETS_MODE=generated-only is the explicit escape hatch for
+ * code-test CI jobs that produce NO apk: it checks only the
+ * procedurally generated pack and prints a loud INCOMPLETE banner.
+ * The authoritative checker (font sizes + SHA-256, exact file sets)
+ * is tools/verify_assets.py; build.sh and the APK CI job run it.
  */
 public class BundledAssetsTest {
     private static int passed = 0;
@@ -53,28 +65,59 @@ public class BundledAssetsTest {
         System.out.println("bundled files=" + all.size()
                 + " totalMB=" + (totalBytes / 1024 / 1024));
 
-        // The 39-font pack is not in git (binary, licensed), so a CI
-        // checkout only has the procedurally generated assets (built by
-        // tools/generate_bundled_assets.py in the workflow). Full-pack
-        // size/font checks apply only when the font pack is present —
-        // i.e. locally, where the real APK is built. Everything else
-        // (generated pack counts, manifest, magic bytes) is always checked.
+        boolean generatedOnly = "generated-only".equals(
+                System.getenv("WALIBRA_ASSETS_MODE"));
         int fontCount = filesUnder(new File(assets, "fonts")).size();
-        boolean fullPack = fontCount >= 39;
-        if (fullPack) {
+        if (generatedOnly) {
+            System.out.println("==================================================");
+            System.out.println("INCOMPLETE PACK MODE (WALIBRA_ASSETS_MODE="
+                    + "generated-only): fonts=" + fontCount
+                    + "; the 39-font pack and licenses are NOT verified. "
+                    + "Code tests only -- do not ship an APK from here.");
+            System.out.println("==================================================");
+        } else {
             check("at least 200 bundled files", all.size() >= 200);
             check("bundled content at least 25MB (big offline pack)",
                     totalBytes >= 25L * 1024 * 1024);
-            check("at least 39 fonts", fontCount >= 39);
-        } else {
-            System.out.println("SKIP full-pack checks: font pack absent "
-                    + "(fonts=" + fontCount + ", CI checkout); "
-                    + "generated-pack checks still apply");
+            check("exactly 39 fonts (full pack; restore fonts or use "
+                    + "generated-only code-test mode)", fontCount == 39);
+            // Every font named in fonts-manifest.json exists with the
+            // recorded size; SHA-256 is checked by verify_assets.py.
+            File fontsManifest = new File(assets, "fonts-manifest.json");
+            check("fonts-manifest.json exists", fontsManifest.isFile());
+            String fm = new String(Files.readAllBytes(fontsManifest.toPath()),
+                    StandardCharsets.UTF_8);
+            Matcher fmMatcher = Pattern.compile(
+                    "\"file\"\\s*:\\s*\"([^\"]+)\"[^}]*?\"bytes\"\\s*:\\s*(\\d+)")
+                    .matcher(fm);
+            int fontEntries = 0;
+            List<String> badFonts = new ArrayList<>();
+            while (fmMatcher.find()) {
+                fontEntries++;
+                File f = new File(assets, "fonts/" + fmMatcher.group(1));
+                if (!f.isFile() || f.length() != Long.parseLong(fmMatcher.group(2)))
+                    badFonts.add(fmMatcher.group(1));
+            }
+            System.out.println("font manifest entries=" + fontEntries
+                    + " bad=" + badFonts);
+            check("fonts-manifest lists exactly 39 fonts", fontEntries == 39);
+            check("every manifest font exists with recorded size",
+                    badFonts.isEmpty());
+            check("license inventory exists", new File(assets,
+                    "licenses/ASSET-LICENSE-INVENTORY.txt").isFile());
+            check("at least 38 license/inventory files",
+                    filesUnder(new File(assets, "licenses")).size() >= 38);
+            check("exactly 20 examples",
+                    filesUnder(new File(assets, "examples")).size() == 20);
+            check("exactly 4 library files",
+                    filesUnder(new File(assets, "library")).size() == 4);
         }
-        check("at least 24 backgrounds",
-                filesUnder(new File(assets, "backgrounds")).size() >= 24);
-        check("at least 12 effects", filesUnder(new File(assets, "effects")).size() >= 12);
-        check("at least 24 sounds", filesUnder(new File(assets, "sounds")).size() >= 24);
+        check("exactly 40 backgrounds (12 numbered + 28 generated)",
+                filesUnder(new File(assets, "backgrounds")).size() == 40);
+        check("exactly 12 effects",
+                filesUnder(new File(assets, "effects")).size() == 12);
+        check("exactly 45 sounds (17 ogg + 28 wav)",
+                filesUnder(new File(assets, "sounds")).size() == 45);
 
         // Every path named in the bundled manifest must exist and be non-empty.
         File manifest = new File(assets, "bundled-manifest.json");
@@ -90,7 +133,7 @@ public class BundledAssetsTest {
             if (!f.isFile() || f.length() == 0) missing.add(matcher.group(1));
         }
         System.out.println("manifest paths=" + paths + " missing=" + missing);
-        check("manifest lists at least 80 assets", paths >= 80);
+        check("manifest lists exactly 112 assets", paths == 112);
         check("every manifest asset exists and is non-empty", missing.isEmpty());
         for (String category : new String[]{"backgrounds", "effects", "sounds",
                 "scenes", "quiz", "phrases", "python", "templates"}) {

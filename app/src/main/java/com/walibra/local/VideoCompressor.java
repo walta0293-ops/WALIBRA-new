@@ -65,6 +65,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class VideoCompressor {
 
+    /** حدود صلبة للحجم (بند 18): لا قراءة/كتابة بلا سقف تملأ القرص/الذاكرة. */
+    public static final long MAX_INPUT_BYTES = 512L * 1024 * 1024;
+    public static final long MAX_OUTPUT_BYTES = 512L * 1024 * 1024;
+    /** أصغر ناتج مقبول عند التحقق؛ أصغر منه ملف مقطوع/فارغ عمليًا. */
+    public static final long MIN_OUTPUT_BYTES = 512;
+    private static final int MAX_TRACKS = 64;
+    private static final int MAX_AUDIO_SAMPLE_BYTES = 4 * 1024 * 1024;
+
     private VideoCompressor() {
     }
 
@@ -252,6 +260,13 @@ public final class VideoCompressor {
         }
 
         ProbeData probe = probe(input);
+        if (probe.info.sizeBytes > MAX_INPUT_BYTES) {
+            throw new CompressException("حجم الفيديو أكبر من الحد الآمن للضغط ("
+                    + (MAX_INPUT_BYTES / (1024 * 1024)) + " ميغابايت)");
+        }
+        if (plan.needsCompression && plan.estimatedSizeBytes > MAX_OUTPUT_BYTES) {
+            throw new CompressException("الحجم المتوقع للناتج أكبر من الحد الآمن");
+        }
         File temp = new File(parent, output.getName() + ".walibra-part");
         if (temp.exists() && !temp.delete()) {
             throw new CompressException("تعذّر حذف ملف مؤقت قديم بجوار ملف الإخراج");
@@ -264,15 +279,26 @@ public final class VideoCompressor {
                 partial = new TranscodeJob(input, temp, plan, probe, listener, cancelled,
                         startedMs).execute();
             }
-            // نجاح: انقل المؤقت إلى الهدف (يستبدل هدفًا سابقًا الآن فقط).
-            if (output.exists() && !output.delete()) {
+            // تحقق من الناتج قبل لمس الهدف: وجود/حجم/قابلية قراءة/حاوية/
+            // أبعاد/مدة. عند الفشل يُحذف المؤقت ويبقى الأصل/الهدف كما هو.
+            VideoPlan.SourceInfo verified = verifyOutput(temp, probe, partial);
+            // استبدال بلا فقدان: الهدف السابق إلى نسخة احتياطية أولًا،
+            // ولا تُحذف إلا بعد نجاح نقل المؤقت مكانه.
+            File backup = new File(parent, output.getName() + ".walibra-backup");
+            deleteQuietly(backup);
+            boolean hadOutput = output.exists();
+            if (hadOutput && !output.renameTo(backup)) {
                 throw new CompressException("تعذّر استبدال ملف الإخراج الموجود");
             }
             if (!temp.renameTo(output)) {
+                if (hadOutput) backup.renameTo(output); // استعادة الأصل
                 throw new CompressException("تعذّر نقل الفيديو المضغوط إلى مكانه النهائي");
             }
+            deleteQuietly(backup);
             fireProgress(listener, 100);
-            return new Result(output, partial.inputBytes, output.length(), partial.durationMs,
+            long verifiedDuration = verified.durationMs > 0
+                    ? verified.durationMs : partial.durationMs;
+            return new Result(output, partial.inputBytes, output.length(), verifiedDuration,
                     partial.width, partial.height, partial.videoBitrateBps, partial.frameRate,
                     partial.copiedWithoutReencode, partial.audioCopied, partial.audioDropped,
                     System.currentTimeMillis() - startedMs);
@@ -297,9 +323,19 @@ public final class VideoCompressor {
             int read;
             while ((read = in.read(buffer)) >= 0) {
                 checkCancelled(cancelled);
-                out.write(buffer, 0, read);
                 copied += read;
+                if (copied > MAX_OUTPUT_BYTES) {
+                    throw new CompressException("حجم الفيديو أكبر من الحد الآمن للنسخ");
+                }
+                out.write(buffer, 0, read);
                 if (total > 0) fireProgress(listener, (int) Math.min(99, copied * 100 / total));
+            }
+            out.flush();
+            if (out instanceof FileOutputStream) {
+                ((FileOutputStream) out).getFD().sync();
+            }
+            if (total > 0 && copied != total) {
+                throw new CompressException("نُسخ الفيديو ناقصًا؛ أُلغي الاستبدال");
             }
         } catch (IOException e) {
             throw new CompressException("تعذّرت قراءة الفيديو أو كتابة الناتج: " + e.getMessage(), e);
@@ -308,6 +344,104 @@ public final class VideoCompressor {
                 probe.info.width, probe.info.height, probe.info.videoBitrateBps,
                 probe.info.frameRate, true, probe.info.hasAudio, false,
                 System.currentTimeMillis() - startedMs);
+    }
+
+    // ---------- التحقق من الناتج قبل الاستبدال (بند 20) ----------
+
+    /**
+     * فحوص ملف أساسية بلا Android: وجود، حجم ضمن [MIN,MAX]، قابلية قراءة،
+     * وتوقيع حاوية MP4 (ftyp) عند توقّع MP4. يعيد وصف المشكلة أو null.
+     */
+    static String basicOutputProblem(File file, boolean expectMp4) {
+        if (file == null || !file.isFile()) return "ملف الناتج غير موجود";
+        long length = file.length();
+        if (length < MIN_OUTPUT_BYTES) return "ملف الناتج صغير جدًا/مقطوع (" + length + " بايت)";
+        if (length > MAX_OUTPUT_BYTES) return "ملف الناتج أكبر من الحد الآمن";
+        if (!file.canRead()) return "ملف الناتج غير قابل للقراءة";
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[12];
+            int read = 0;
+            while (read < head.length) {
+                int n = in.read(head, read, head.length - read);
+                if (n < 0) break;
+                read += n;
+            }
+            if (read < 8) return "تعذّرت قراءة بداية ملف الناتج";
+            if (expectMp4 && !(head[4] == 'f' && head[5] == 't'
+                    && head[6] == 'y' && head[7] == 'p')) {
+                return "الناتج ليس حاوية MP4 صالحة (لا توقيع ftyp)";
+            }
+        } catch (IOException e) {
+            return "تعذّرت قراءة ملف الناتج: " + e.getMessage();
+        }
+        return null;
+    }
+
+    /**
+     * مقارنة منطقية خالصة بين الناتج المفحوص والمتوقع: حجم، أبعاد
+     * (بتسامح محاذاة/دوران)، ومدة (بتسامح). يعيد وصف المشكلة أو null.
+     */
+    static String outputProblem(long outputBytes, VideoPlan.SourceInfo out,
+                                int expectedWidth, int expectedHeight,
+                                long sourceDurationMs, boolean copied,
+                                long inputBytes) {
+        boolean exactCopy = copied && inputBytes > 0 && outputBytes == inputBytes;
+        if (outputBytes < MIN_OUTPUT_BYTES && !exactCopy) {
+            return "ملف الناتج صغير جدًا/مقطوع";
+        }
+        if (outputBytes > MAX_OUTPUT_BYTES) return "ملف الناتج أكبر من الحد الآمن";
+        if (out == null) return "تعذّر فحص الناتج";
+        if (copied && inputBytes > 0 && outputBytes != inputBytes) {
+            return "حجم النسخة لا يطابق الأصل";
+        }
+        boolean dimsOk = Math.abs(out.width - expectedWidth) <= 16
+                && Math.abs(out.height - expectedHeight) <= 16;
+        boolean swappedOk = Math.abs(out.width - expectedHeight) <= 16
+                && Math.abs(out.height - expectedWidth) <= 16;
+        if (!dimsOk && !swappedOk) {
+            return "أبعاد الناتج " + out.width + "x" + out.height
+                    + " لا تطابق المتوقع " + expectedWidth + "x" + expectedHeight;
+        }
+        if (sourceDurationMs > 0) {
+            if (out.durationMs <= 0) return "مدة الناتج غير معروفة؛ قد يكون مقطوعًا";
+            long tolerance = Math.max(2000, sourceDurationMs / 5);
+            if (Math.abs(out.durationMs - sourceDurationMs) > tolerance) {
+                return "مدة الناتج " + out.durationMs + "ms لا تطابق المصدر "
+                        + sourceDurationMs + "ms";
+            }
+        }
+        return null;
+    }
+
+    /** تحقق كامل: ملف + إعادة فحص بالمحلّل + مقارنة. فشل صريح عند أي مشكلة. */
+    private static VideoPlan.SourceInfo verifyOutput(File temp, ProbeData source,
+                                                     Result partial)
+            throws CompressException {
+        String basic = basicOutputProblem(temp, !partial.copiedWithoutReencode);
+        if (basic != null && partial.copiedWithoutReencode
+                && partial.inputBytes > 0 && temp.length() == partial.inputBytes
+                && temp.length() < MIN_OUTPUT_BYTES) {
+            basic = null; // نسخة مطابقة صغيرة أصلًا: الحجم وحده ليس عيبًا
+        }
+        if (basic != null) {
+            throw new CompressException("فشل التحقق من الفيديو المضغوط: " + basic
+                    + "؛ لم يُستبدل الأصل");
+        }
+        VideoPlan.SourceInfo out;
+        try {
+            out = probe(new FileSource(temp)).info;
+        } catch (CompressException e) {
+            throw new CompressException("فشل التحقق من الفيديو المضغوط: "
+                    + e.getMessage() + "؛ لم يُستبدل الأصل", e);
+        }
+        String problem = outputProblem(temp.length(), out, partial.width,
+                partial.height, source.info.durationMs,
+                partial.copiedWithoutReencode, partial.inputBytes);
+        if (problem != null) {
+            throw new CompressException("فشل التحقق من الفيديو المضغوط: " + problem
+                    + "؛ لم يُستبدل الأصل");
+        }
+        return out;
     }
 
     // ---------- فحص المصدر ----------
@@ -327,6 +461,9 @@ public final class VideoCompressor {
         try {
             extractor = input.openExtractor();
             ProbeData data = new ProbeData();
+            if (extractor.getTrackCount() > MAX_TRACKS) {
+                throw new CompressException("عدد مسارات الفيديو غير معقول؛ قد يكون الملف تالفًا");
+            }
             for (int i = 0; i < extractor.getTrackCount(); i++) {
                 MediaFormat format = extractor.getTrackFormat(i);
                 String mime = format.getString(MediaFormat.KEY_MIME);
@@ -348,6 +485,12 @@ public final class VideoCompressor {
             if (data.codedWidth <= 0 || data.codedHeight <= 0) {
                 throw new CompressException("أبعاد الفيديو غير معروفة أو غير صالحة");
             }
+            if (data.codedWidth > VideoPlan.MAX_SOURCE_DIMENSION
+                    || data.codedHeight > VideoPlan.MAX_SOURCE_DIMENSION
+                    || (long) data.codedWidth * data.codedHeight
+                            > VideoPlan.MAX_SOURCE_PIXELS) {
+                throw new CompressException("أبعاد الفيديو أكبر من الحد الآمن للمعالجة");
+            }
             // أبعاد العرض بعد قصّ الحواف إن وُجدت.
             int displayW = data.codedWidth
                     - getInt(v, "crop-left", 0) - getInt(v, "crop-right", 0);
@@ -366,9 +509,17 @@ public final class VideoCompressor {
             long sizeBytes = input.sizeBytes();
             int videoBps = getInt(v, MediaFormat.KEY_BIT_RATE, 0);
             if (videoBps <= 0 && sizeBytes > 0 && durationMs > 0) {
-                // تقدير من الحجم والمدة عند غياب معدّل المسار.
-                long totalBps = sizeBytes * 8000L / durationMs;
-                videoBps = (int) Math.max(0, totalBps - audioBps);
+                // تقدير من الحجم والمدة عند غياب معدّل المسار (بلا فيض).
+                double totalBps = sizeBytes * 8000.0 / durationMs;
+                double est = Math.max(0, totalBps - audioBps);
+                videoBps = est > VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS
+                        ? VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS : (int) est;
+            }
+            if (videoBps > VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS) {
+                videoBps = VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS;
+            }
+            if (audioBps > VideoPlan.MAX_SOURCE_AUDIO_BITRATE_BPS) {
+                audioBps = VideoPlan.MAX_SOURCE_AUDIO_BITRATE_BPS;
             }
             data.info = new VideoPlan.SourceInfo(
                     displayW, displayH, durationMs, sizeBytes, videoBps,
@@ -376,6 +527,10 @@ public final class VideoCompressor {
                     getInt(v, MediaFormat.KEY_ROTATION, 0),
                     v.getString(MediaFormat.KEY_MIME));
             return data;
+        } catch (IllegalArgumentException e) {
+            // قيم مصدر مصطنعة رفضتها حدود VideoPlan.
+            throw new CompressException("بيانات الفيديو خارج الحدود الآمنة: "
+                    + e.getMessage(), e);
         } catch (IOException e) {
             throw new CompressException("تعذّرت قراءة ملف الفيديو: " + e.getMessage(), e);
         } finally {
@@ -609,6 +764,7 @@ public final class VideoCompressor {
         private boolean audioCopyable;
         private boolean audioDropped;
         private long audioSamplesWritten;
+        private long videoSamplesWritten;
 
         private long lastActivityMs;
         private long deadlineMs;
@@ -715,8 +871,11 @@ public final class VideoCompressor {
                 if (AAC_MIME.equalsIgnoreCase(audioMime)) {
                     audioExtractor = input.openExtractor();
                     audioExtractor.selectTrack(probe.audioTrack);
-                    int capacity = Math.max(256 * 1024,
-                            getInt(probe.audioFormat, MediaFormat.KEY_MAX_INPUT_SIZE, 0));
+                    // سقف صلب: KEY_MAX_INPUT_SIZE مصطنع لا يخصص غيغابايتات.
+                    int declared = getInt(probe.audioFormat,
+                            MediaFormat.KEY_MAX_INPUT_SIZE, 0);
+                    int capacity = Math.min(MAX_AUDIO_SAMPLE_BYTES,
+                            Math.max(256 * 1024, declared));
                     audioBuffer = ByteBuffer.allocate(capacity);
                     audioCopyable = true;
                 } else {
@@ -913,6 +1072,11 @@ public final class VideoCompressor {
                         info.presentationTimeUs = ptsUs;
                         lastVideoPtsWritten = ptsUs;
                         muxer.writeSampleData(muxVideoTrack, buffer, info);
+                        if ((++videoSamplesWritten & 63) == 0
+                                && tempOut.length() > MAX_OUTPUT_BYTES) {
+                            throw new CompressException(
+                                    "تجاوز الناتج الحد الآمن للحجم وتوقّف الضغط");
+                        }
                     }
                     encoder.releaseOutputBuffer(index, false);
                     lastActivityMs = System.currentTimeMillis();

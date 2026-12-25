@@ -229,6 +229,66 @@ public final class WifiDirect {
         return Math.max(0, Math.min(15, intent));
     }
 
+    /**
+     * The only WPS setup this class will ever request: push-button.
+     * PIN modes (KEYPAD, DISPLAY, LABEL) are weak and never used.
+     */
+    public static int secureWpsSetup() { return WpsInfo.PBC; }
+
+    /** True only for WPS push-button; every PIN mode is rejected. */
+    public static boolean isAcceptableWpsSetup(int setup) {
+        return setup == WpsInfo.PBC;
+    }
+
+    /** True for WPS PIN modes, which must never be requested. */
+    public static boolean isPinWpsSetup(int setup) {
+        return setup == WpsInfo.KEYPAD || setup == WpsInfo.DISPLAY
+                || setup == WpsInfo.LABEL;
+    }
+
+    /** WPA2 passphrase for a named group: 8-63 printable ASCII chars. */
+    public static boolean isValidGroupPassphrase(String passphrase) {
+        if (passphrase == null || passphrase.length() < 8
+                || passphrase.length() > 63) {
+            return false;
+        }
+        for (int i = 0; i < passphrase.length(); i++) {
+            char c = passphrase.charAt(i);
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Android requires P2P group names to start with "DIRECT-" and fit
+     * in 32 characters. Builds one from a short suffix (for example the
+     * pairing session id), stripping anything unsafe; returns null when
+     * nothing usable remains.
+     */
+    public static String groupNetworkName(String suffix) {
+        if (suffix == null) return null;
+        String clean = suffix.replaceAll("[^A-Za-z0-9_-]", "");
+        if (clean.isEmpty()) return null;
+        String name = "DIRECT-WALIBRA-" + clean;
+        return name.length() <= 32 ? name : name.substring(0, 32);
+    }
+
+    /** True when a group name is usable with the API 29+ builder. */
+    public static boolean isValidGroupNetworkName(String name) {
+        return name != null && name.startsWith("DIRECT-")
+                && name.length() > 7 && name.length() <= 32;
+    }
+
+    /**
+     * Cleanup decision, kept pure for tests: closing must remove the
+     * group when one is formed or a connect/create is still pending, so
+     * no group or half-open invitation is left behind.
+     */
+    public static boolean shouldRemoveGroupOnClose(boolean groupFormed,
+                                                   boolean pendingConnectOrCreate) {
+        return groupFormed || pendingConnectOrCreate;
+    }
+
     public static GroupRole roleOf(boolean groupFormed, boolean isGroupOwner) {
         if (!groupFormed) return GroupRole.NONE;
         return isGroupOwner ? GroupRole.OWNER : GroupRole.CLIENT;
@@ -371,6 +431,8 @@ public final class WifiDirect {
     private volatile GroupState groupState = GroupState.none();
     private volatile List<Peer> peers = Collections.emptyList();
     private String lastPeersSignature = "";
+    private volatile boolean pendingConnectOrCreate;
+    private volatile boolean weCreatedGroup;
 
     private final WifiP2pManager.ChannelListener channelListener =
             new WifiP2pManager.ChannelListener() {
@@ -535,9 +597,12 @@ public final class WifiDirect {
     }
 
     /**
-     * Final shutdown: stop listening for broadcasts, halt discovery, and
-     * close the channel (API 27+). Does NOT leave an existing group — call
-     * {@link #disconnect()} first if the group should end. Idempotent.
+     * Final shutdown: stop listening for broadcasts, halt discovery,
+     * remove the P2P group (or cancel a pending connection), and close
+     * the channel (API 27+). A group formed for WALIBRA must never
+     * outlive the screen that created it, so close() always cleans it
+     * up; call {@link #disconnect()} first only when the UI needs the
+     * disconnect result reported. Idempotent, never throws.
      */
     public void close() {
         if (closed) return;
@@ -549,13 +614,32 @@ public final class WifiDirect {
             try {
                 manager.stopPeerDiscovery(ch, silentListener());
             } catch (RuntimeException ignored) { }
+            if (shouldRemoveGroupOnClose(groupState.groupFormed,
+                    pendingConnectOrCreate)) {
+                try {
+                    if (groupState.groupFormed) {
+                        manager.removeGroup(ch, silentListener());
+                    } else {
+                        manager.cancelConnect(ch, silentListener());
+                    }
+                } catch (RuntimeException ignored) { }
+            }
             if (Build.VERSION.SDK_INT >= 27) {
                 try {
                     ch.close();
                 } catch (LinkageError | RuntimeException ignored) { }
             }
         }
+        pendingConnectOrCreate = false;
+        weCreatedGroup = false;
         discovering = false;
+        groupState = GroupState.none();
+    }
+
+    /** Leave the group and shut down; the onDestroy one-liner. */
+    public void disconnectAndClose() {
+        disconnect();
+        close();
     }
 
     public boolean isStarted() { return receiverRegistered; }
@@ -667,15 +751,69 @@ public final class WifiDirect {
         WifiP2pConfig config = new WifiP2pConfig();
         config.deviceAddress = deviceAddress.trim();
         config.groupOwnerIntent = clampGroupOwnerIntent(groupOwnerIntent);
-        config.wps.setup = WpsInfo.PBC;
+        // Push-button only, never a WPS PIN. Prefer the passphrase path
+        // (connectWithPassphrase) on API 29+ when a QR secret is available.
+        config.wps.setup = secureWpsSetup();
+        pendingConnectOrCreate = true;
         try {
             manager.connect(ch, config, actionListener(
                     "جارٍ الاتصال بالهاتف الآخر… وافق على طلب الاتصال إن ظهر عليه.",
-                    "تعذر بدء الاتصال بالهاتف الآخر. "));
+                    "تعذر بدء الاتصال بالهاتف الآخر. ",
+                    this::cleanupAfterFailedConnect));
             return true;
         } catch (SecurityException e) {
+            pendingConnectOrCreate = false;
             listener.onError(permissionRationaleAr(Build.VERSION.SDK_INT));
             return false;
+        }
+    }
+
+    /**
+     * Join a named WPA2 group by passphrase (API 29+), the strong
+     * alternative to WPS: the passphrase is a random secret carried in
+     * the pairing QR, persistent mode is off, and no accept prompt on
+     * the owner can be tapped by a stranger. Pair with
+     * {@link #createGroup(String, String)} on the sender.
+     */
+    public boolean connectWithPassphrase(String networkName, String passphrase) {
+        if (!isValidGroupNetworkName(networkName)
+                || !isValidGroupPassphrase(passphrase)) {
+            listener.onError("بيانات مجموعة Wi-Fi Direct غير صالحة. امسح رمز الاقتران من جديد.");
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            listener.onError("الاتصال بعبارة مرور Wi-Fi Direct يحتاج أندرويد 10 أو أحدث. استخدم البحث والاتصال العادي ثم وافق على الطلب.");
+            return false;
+        }
+        WifiP2pManager.Channel ch = readyChannel(true);
+        if (ch == null) return false;
+        WifiP2pConfig config = new WifiP2pConfig.Builder()
+                .setNetworkName(networkName)
+                .setPassphrase(passphrase)
+                .enablePersistentMode(false)
+                .build();
+        pendingConnectOrCreate = true;
+        try {
+            manager.connect(ch, config, actionListener(
+                    "جارٍ الاتصال بمجموعة الهاتف الآخر بعبارة المرور…",
+                    "تعذر الاتصال بمجموعة الهاتف الآخر. ",
+                    this::cleanupAfterFailedConnect));
+            return true;
+        } catch (SecurityException e) {
+            pendingConnectOrCreate = false;
+            listener.onError(permissionRationaleAr(Build.VERSION.SDK_INT));
+            return false;
+        }
+    }
+
+    /** A failed connect must not leave a half-open invitation behind. */
+    private void cleanupAfterFailedConnect() {
+        pendingConnectOrCreate = false;
+        WifiP2pManager.Channel ch = channel;
+        if (manager != null && ch != null && !groupState.groupFormed) {
+            try {
+                manager.cancelConnect(ch, silentListener());
+            } catch (RuntimeException ignored) { }
         }
     }
 
@@ -693,21 +831,86 @@ public final class WifiDirect {
         }
         WifiP2pManager.Channel ch = readyChannel(true);
         if (ch == null) return false;
+        pendingConnectOrCreate = true;
+        weCreatedGroup = true;
         try {
             manager.createGroup(ch, actionListener(
                     "جارٍ إنشاء مجموعة Wi-Fi Direct… على الهاتف الآخر ابحث ثم اتصل بهذا الجهاز.",
-                    "تعذر إنشاء المجموعة. "));
+                    "تعذر إنشاء المجموعة. ",
+                    this::cleanupAfterFailedCreate));
             return true;
         } catch (SecurityException e) {
+            pendingConnectOrCreate = false;
+            weCreatedGroup = false;
             listener.onError(permissionRationaleAr(Build.VERSION.SDK_INT));
             return false;
         }
+    }
+
+    /**
+     * Create a named WPA2 group with a random passphrase (API 29+),
+     * persistent mode off so the group is not remembered after
+     * disconnect. Carry {@code networkName} + {@code passphrase} in the
+     * pairing QR; the receiver joins with
+     * {@link #connectWithPassphrase}. This replaces WPS entirely.
+     */
+    public boolean createGroup(String networkName, String passphrase) {
+        if (groupState.groupFormed) {
+            listener.onInfo(groupState.isGroupOwner
+                    ? "المجموعة قائمة وهذا الجهاز مالكها. انتظر اتصال الهاتف الآخر."
+                    : "هذا الجهاز متصل بمجموعة بالفعل. اقطع الاتصال أولًا لإنشاء مجموعة جديدة.");
+            return groupState.isGroupOwner;
+        }
+        if (!isValidGroupNetworkName(networkName)
+                || !isValidGroupPassphrase(passphrase)) {
+            listener.onError("بيانات مجموعة Wi-Fi Direct غير صالحة. حاول من جديد.");
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            listener.onError("إنشاء مجموعة بعبارة مرور يحتاج أندرويد 10 أو أحدث. استخدم إنشاء المجموعة العادي ثم وافق على طلب الاتصال.");
+            return false;
+        }
+        WifiP2pManager.Channel ch = readyChannel(true);
+        if (ch == null) return false;
+        WifiP2pConfig config = new WifiP2pConfig.Builder()
+                .setNetworkName(networkName)
+                .setPassphrase(passphrase)
+                .enablePersistentMode(false)
+                .build();
+        pendingConnectOrCreate = true;
+        weCreatedGroup = true;
+        try {
+            manager.createGroup(ch, config, actionListener(
+                    "جارٍ إنشاء مجموعة Wi-Fi Direct بعبارة مرور… امسح الرمز على الهاتف الآخر للاتصال.",
+                    "تعذر إنشاء المجموعة. ",
+                    this::cleanupAfterFailedCreate));
+            return true;
+        } catch (SecurityException e) {
+            pendingConnectOrCreate = false;
+            weCreatedGroup = false;
+            listener.onError(permissionRationaleAr(Build.VERSION.SDK_INT));
+            return false;
+        }
+    }
+
+    /** A failed create must not leave a group we own lingering. */
+    private void cleanupAfterFailedCreate() {
+        pendingConnectOrCreate = false;
+        WifiP2pManager.Channel ch = channel;
+        if (manager != null && ch != null && weCreatedGroup
+                && groupState.groupFormed) {
+            try {
+                manager.removeGroup(ch, silentListener());
+            } catch (RuntimeException ignored) { }
+        }
+        weCreatedGroup = false;
     }
 
     /** Cancel a connection attempt that has not formed a group yet. */
     public boolean cancelConnect() {
         WifiP2pManager.Channel ch = readyChannel(false);
         if (ch == null) return false;
+        pendingConnectOrCreate = false;
         try {
             manager.cancelConnect(ch, actionListener("أُلغي طلب الاتصال.",
                     "تعذر إلغاء طلب الاتصال. "));
@@ -729,6 +932,8 @@ public final class WifiDirect {
         WifiP2pManager.ActionListener done = new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {
                 discovering = false;
+                pendingConnectOrCreate = false;
+                weCreatedGroup = false;
                 updateGroupState(GroupState.none());
                 listener.onInfo("قُطع اتصال Wi-Fi Direct.");
             }
@@ -782,8 +987,14 @@ public final class WifiDirect {
         GroupState previous = groupState;
         if (previous.equals(next)) return;
         groupState = next;
-        if (next.groupFormed) listener.onGroupFormed(next);
-        else if (previous.groupFormed) listener.onGroupLost();
+        if (next.groupFormed) {
+            pendingConnectOrCreate = false;
+            listener.onGroupFormed(next);
+        } else if (previous.groupFormed) {
+            pendingConnectOrCreate = false;
+            weCreatedGroup = false;
+            listener.onGroupLost();
+        }
     }
 
     /** Channel for a user-initiated op; explains refusals in Arabic. */
@@ -813,12 +1024,19 @@ public final class WifiDirect {
 
     private WifiP2pManager.ActionListener actionListener(String successAr,
                                                          String failurePrefixAr) {
+        return actionListener(successAr, failurePrefixAr, null);
+    }
+
+    private WifiP2pManager.ActionListener actionListener(String successAr,
+                                                         String failurePrefixAr,
+                                                         Runnable onFailureCleanup) {
         return new WifiP2pManager.ActionListener() {
             @Override public void onSuccess() {
                 if (successAr != null) listener.onInfo(successAr);
             }
 
             @Override public void onFailure(int reason) {
+                if (onFailureCleanup != null) onFailureCleanup.run();
                 listener.onError(failurePrefixAr + errorMessageAr(reason));
             }
         };

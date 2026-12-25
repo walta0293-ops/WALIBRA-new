@@ -140,6 +140,24 @@ public class UiSimplifyTest {
                 && UiSimplify.searchModules("math").size() == 1
                 && UiSimplify.searchModules("").size() == UiSimplify.PYTHON_MODULES.length
                 && UiSimplify.searchModules("لا-يوجد").isEmpty());
+        // إصلاحات تحكم: مراقب/صامت/زمني/أمان/RTL/أداء (تفصيلها في MainActivityFixTest).
+        check("مراقب لا يقطع السليم ويسأل قبل القطع",
+                UiSimplify.watchdogAction(100000, 95000, 0, 0) == UiSimplify.WATCHDOG_OK
+                && UiSimplify.watchdogAction(112000, 100000, 0, 0) == UiSimplify.WATCHDOG_PROBE
+                && UiSimplify.watchdogAction(124000, 100000, 120000, 2) == UiSimplify.WATCHDOG_CUT);
+        check("صامت وطوارئ يمنعان الصوت",
+                !UiSimplify.soundAllowed("د — بث صامت بصري كامل", false, false)
+                && !UiSimplify.soundAllowed("أ — صوت", true, false)
+                && UiSimplify.mediaHidden(false, true));
+        check("خط زمني مستقل ومناطق أمان",
+                UiSimplify.timelineVisible(66000, 60000, 0, 5, 0, 0)
+                && UiSimplify.safeZoneRects(1080, 1920).length == 3
+                && UiSimplify.clampToSafeZone(60, 60, 960, 300, 1080, 1920)[1] >= 180);
+        check("عزل أرقام داخل عربي متصل",
+                UiSimplify.bidiIsolate("النتيجة 85% اليوم").contains("\u206885%\u2069"));
+        check("إيقاع مؤقت موفر",
+                UiSimplify.tickDelayMs(true, false, true) == 1000
+                && UiSimplify.tickDelayMs(false, true, true) == 2000);
         System.out.println("UiSimplifyTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }

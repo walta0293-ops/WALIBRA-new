@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Generate WALIBRA bundled assets (own work, no external rights):
-backgrounds (PIL), sounds/music/ambience (synthesized -> ogg via ffmpeg),
-python examples, phrase/question/sticker/dictionary libraries.
+12 numbered backgrounds (PIL), 17 sounds/music/ambience (synthesized
+-> ogg via ffmpeg), 20 python examples, phrase/question/sticker/
+dictionary libraries, and ASSETS-README.md.
 Run: python3 tools/generate_assets.py   (offline; ffmpeg only for ogg)
+Needs: Pillow + numpy + ffmpeg (build-time only; the APK needs nothing).
+The other generated pack (28 backgrounds, 12 effects, 28 wav, bundled/
+JSON) comes from tools/generate_bundled_assets.py; the 39 licensed
+fonts are NOT generated here -- see tools/verify_assets.py.
+Verify afterwards: python3 tools/verify_assets.py
 """
-import math, os, random, subprocess, wave, struct
+import math, os, random, shutil, struct, subprocess, sys, wave, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -168,7 +174,45 @@ def write_ogg(samples, name):
         wf.writeframes(struct.pack("<%dh" % len(samples), *(np.clip(samples, -1, 1) * 32000).astype(np.int16)))
     out = os.path.join(ROOT, "sounds", name + ".ogg")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", wav, "-c:a", "libvorbis", "-q:a", "3", out], check=True)
+    fix_ogg_serial(out, zlib.crc32(name.encode("utf-8")))
     print("sound", name, os.path.getsize(out) // 1024, "KB")
+
+_OGG_CRC_TABLE = []
+for _i in range(256):
+    _r = _i << 24
+    for _ in range(8):
+        _r = ((_r << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if _r & 0x80000000 \
+            else (_r << 1) & 0xFFFFFFFF
+    _OGG_CRC_TABLE.append(_r)
+
+def fix_ogg_serial(path, serial):
+    """Pin the Ogg stream serial number and recompute page CRCs.
+
+    ffmpeg's Ogg muxer writes a random serial number into every page,
+    so identical audio produced a different .ogg (different SHA-256)
+    on every regeneration. Rewriting the serial to a fixed per-name
+    value (and fixing the Ogg CRC, polynomial 0x04C11DB7) makes the
+    generated files byte-for-byte reproducible.
+    """
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    pos = 0
+    while pos < len(data):
+        if data[pos:pos + 4] != b"OggS":
+            raise ValueError("bad Ogg page at %d in %s" % (pos, path))
+        nseg = data[pos + 26]
+        total = 27 + nseg + sum(data[pos + 27:pos + 27 + nseg])
+        page = bytearray(data[pos:pos + total])
+        page[14:18] = struct.pack("<I", serial)
+        page[22:26] = b"\x00\x00\x00\x00"
+        crc = 0
+        for b in page:
+            crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC_TABLE[((crc >> 24) ^ b) & 0xFF]
+        page[22:26] = struct.pack("<I", crc)
+        data[pos:pos + total] = page
+        pos += total
+    with open(path, "wb") as f:
+        f.write(data)
 
 def sounds():
     write_ogg(seq([880, 1174, 1568], 0.22), "chime")
@@ -243,6 +287,75 @@ EXAMPLES = {
 "14-random-lib.py": "# مكتبة random المدمجة\nimport random\nnames = ['سارة', 'عمر', 'ليان', 'يوسف']\nprint('الفائز:', random.choice(names))\nprint('نرد:', random.randint(1, 6))\n",
 "15-statistics-lib.py": "# مكتبة statistics المدمجة\nimport statistics\ndata = [10, 20, 20, 30, 40]\nprint('المتوسط', statistics.mean(data))\nprint('الوسيط', statistics.median(data))\n",
 "16-quiz-code.py": "# مسابقة برمجية\nquestions = [('عاصمة اليمن؟', 'صنعاء'), ('2+2؟', '4')]\nscore = 0\nfor q, a in questions:\n    ans = input(q + ' ')\n    if ans == a:\n        score += 10\n        print('صحيح')\n    else:\n        print('الصحيح:', a)\nprint('نقاطك', score)\n",
+# Examples 17-20 (expanded MiniPython libraries) live here too, so a
+# fresh checkout regenerates all 20 examples, not just 01-16.
+"17-json-re.py": r'''# مكتبتا json و re المضمّنتان دون نت
+import json
+import re
+
+data = {"الاسم": "وليد", "النقاط": [10, 20, 30], "نشط": True}
+text = json.dumps(data, ensure_ascii=False, sort_keys=True)
+print(text)
+back = json.loads(text)
+print(back["الاسم"], sum(back["النقاط"]))
+
+message = "تواصل: walid@example.com أو 777123456"
+print(re.findall(r"\d+", message))
+m = re.search(r"(\w+)@(\w+)", message)
+print(m.group(1), m.group(2))
+print(re.sub(r"\s+", "-", "بث مباشر اليوم"))
+''',
+"18-datetime-collections.py": '''# التاريخ والمجموعات: datetime و collections
+from datetime import date, timedelta
+from collections import Counter, defaultdict, deque
+
+today = date(2026, 12, 24)
+print("اليوم:", today.isoformat())
+print("بعد أسبوع:", today + timedelta(days=7))
+
+votes = Counter(["أحمر", "أزرق", "أحمر", "أخضر", "أحمر", "أزرق"])
+print("الأكثر تصويتًا:", votes.most_common(2))
+
+groups = defaultdict(list)
+for name, team in [("سارة", "أ"), ("عمر", "ب"), ("ليان", "أ")]:
+    groups[team].append(name)
+print(dict(groups))
+
+queue = deque(["الأول", "الثاني"])
+queue.append("الثالث")
+print(queue.popleft(), list(queue))
+''',
+"19-fractions-decimal.py": '''# حساب دقيق: fractions و decimal
+from fractions import Fraction
+from decimal import Decimal
+
+half = Fraction(1, 2)
+third = Fraction(1, 3)
+print("نصف + ثلث =", half + third)
+print("ثلث × 3 =", third * 3)
+
+price = Decimal("19.99")
+tax = Decimal("0.15")
+print("السعر مع الضريبة:", price * (1 + tax))
+print("0.1 + 0.2 بدقة Decimal:", Decimal("0.1") + Decimal("0.2"))
+''',
+"20-itertools-functools.py": '''# أدوات قوية: itertools و functools و heapq
+import itertools
+import functools
+import heapq
+
+print(list(itertools.combinations(["أ", "ب", "ج"], 2)))
+print(list(itertools.accumulate([5, 10, 15, 20])))
+print(functools.reduce(lambda a, b: a * b, [1, 2, 3, 4]))
+
+@functools.lru_cache(maxsize=50)
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+print("فيبوناتشي 15:", fib(15))
+scores = [70, 95, 88, 100, 60]
+print("أعلى 3 نتائج:", heapq.nlargest(3, scores))
+''',
 }
 
 PHRASES = """# عبارات جاهزة مصنفة — سطر: تصنيف|عبارة
@@ -309,15 +422,33 @@ def libraries():
                        ("stickers.txt", STICKERS), ("dictionary-ar-en.txt", DICT_AR_EN)]:
         open(os.path.join(ROOT, "library", name), "w", encoding="utf-8").write(text)
     readme = """# أصول WALIBRA المدمجة
-كل الخلفيات والأصوات والموسيقى والأمثلة والمكتبات النصية هنا مولّدة
-برمجيًا خصيصًا لـWALIBRA بسكربت tools/generate_assets.py (عمل أصلي،
-لا حقوق خارجية)، وتعمل داخل APK دون نت. الخطوط الـ39 ورخصها في
-assets/fonts وassets/licenses.
+الحزمة الكاملة داخل APK دون نت: 39 خطًا مرخصًا (assets/fonts ورخصها
+وجردها في assets/licenses/ASSET-LICENSE-INVENTORY.txt)، 40 خلفية،
+12 مؤثرًا بصريًا، 45 صوتًا، 20 مثال Python في examples/ و12 في
+bundled/python/، 4 مكتبات نصية في library/، و44 ملف مشاهد/قوالب/
+أسئلة/عبارات في bundled/ (112 أصلًا في bundled-manifest.json).
+ما عدا الخطوط مولّد برمجيًا داخل المشروع (عمل أصلي بحسب توثيق
+المشروع، لا حقوق خارجية مسجلة): tools/generate_assets.py يولّد
+12 خلفية مرقمة و17 صوت OGG والأمثلة العشرين والمكتبات الأربع
+(يحتاج Pillow وnumpy وffmpeg وقت البناء فقط)،
+وtools/generate_bundled_assets.py يولّد 28 خلفية و12 مؤثرًا و28 صوت
+WAV وملفات bundled/ وbundled-manifest.json (Pillow وnumpy فقط).
+الخطوط الـ39 ثنائيات لا يولّدها أي سكربت: 35 خط OFL مصادرها URL في
+fonts-manifest.json، و4 خطوط Typewriter Studio تُنسخ من حزمتها
+الأصلية (لا URL مسجلًا في المشروع). التحقق الصارم من الحزمة كلها
+(أسماء وأحجام وبصمات الخطوط): python3 tools/verify_assets.py —
+يفشل بصوت عالٍ عند أي نقص بدل APK ناقص صامت.
 """
     open(os.path.join(ROOT, "ASSETS-README.md"), "w", encoding="utf-8").write(readme)
     print("examples", len(EXAMPLES), "libraries written")
 
 if __name__ == "__main__":
+    if shutil.which("ffmpeg") is None:
+        sys.exit("ERROR: ffmpeg not found; the 17 .ogg sounds cannot be "
+                 "generated. Install ffmpeg (build-time only) and re-run; "
+                 "refusing to produce a silently incomplete pack.")
     for d in ("backgrounds", "sounds", "examples", "library"):
         os.makedirs(os.path.join(ROOT, d), exist_ok=True)
     backgrounds(); sounds(); libraries()
+    print("done: 12 backgrounds, 17 ogg sounds, %d examples, 4 libraries"
+          % len(EXAMPLES))

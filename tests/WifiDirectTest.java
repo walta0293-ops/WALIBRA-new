@@ -184,6 +184,50 @@ public class WifiDirectTest {
                         && !WifiDirect.deviceStatusAr(UNAVAILABLE).isEmpty()
                         && !WifiDirect.deviceStatusAr(99).isEmpty());
 
+
+        // WPS: push-button only, PIN modes never acceptable.
+        // WpsInfo values: PBC=0, DISPLAY=1, KEYPAD=2, LABEL=3, INVALID=4.
+        check("secure WPS setup is push-button", WifiDirect.secureWpsSetup() == 0);
+        check("PBC acceptable", WifiDirect.isAcceptableWpsSetup(0));
+        check("WPS PIN modes rejected",
+                !WifiDirect.isAcceptableWpsSetup(2)
+                && !WifiDirect.isAcceptableWpsSetup(1)
+                && !WifiDirect.isAcceptableWpsSetup(3)
+                && !WifiDirect.isAcceptableWpsSetup(4)
+                && WifiDirect.isPinWpsSetup(2)
+                && WifiDirect.isPinWpsSetup(1)
+                && WifiDirect.isPinWpsSetup(3)
+                && !WifiDirect.isPinWpsSetup(0));
+
+        // Named WPA2 group (passphrase path replacing WPS).
+        check("passphrase length rules",
+                WifiDirect.isValidGroupPassphrase("12345678")
+                && !WifiDirect.isValidGroupPassphrase("short")
+                && !WifiDirect.isValidGroupPassphrase(null)
+                && !WifiDirect.isValidGroupPassphrase("has\u00e9accent12"));
+        String groupName = WifiDirect.groupNetworkName("sid_ABC-123");
+        check("group name built with DIRECT prefix",
+                "DIRECT-WALIBRA-sid_ABC-123".equals(groupName)
+                && WifiDirect.isValidGroupNetworkName(groupName));
+        check("group name sanitizes and caps length",
+                WifiDirect.groupNetworkName("a b/c").equals("DIRECT-WALIBRA-abc")
+                && WifiDirect.groupNetworkName(
+                        "abcdefghijklmnopqrstuvwxyz0123456789").length() == 32
+                && WifiDirect.groupNetworkName("!!!") == null
+                && WifiDirect.groupNetworkName(null) == null);
+        check("group name validation",
+                !WifiDirect.isValidGroupNetworkName("WALIBRA-x")
+                && !WifiDirect.isValidGroupNetworkName("DIRECT-")
+                && !WifiDirect.isValidGroupNetworkName(null));
+
+        // Group cleanup decision on close/failure.
+        check("close removes formed group",
+                WifiDirect.shouldRemoveGroupOnClose(true, false));
+        check("close cancels pending connect/create",
+                WifiDirect.shouldRemoveGroupOnClose(false, true));
+        check("close with nothing pending is quiet",
+                !WifiDirect.shouldRemoveGroupOnClose(false, false));
+
         System.out.println("WifiDirectTest: " + passed + " checks passed");
     }
 }

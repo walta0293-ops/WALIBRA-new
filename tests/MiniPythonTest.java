@@ -683,6 +683,60 @@ public class MiniPythonTest {
         expectContains("await outside async error", "await 1", "await");
         expectContains("yield outside generator error", "yield 1", "yield");
 
+        // --- بند 17/18: ذاكرة تقديرية إجمالية ومفاتيح DAG وtrace وعرض % ---
+        expectContains("aggregate memory: many big strings blocked",
+                "big = []\nfor i in range(9000):\n    big.append('x' * 10000)\nprint(len(big))",
+                "حد الذاكرة التقديرية");
+        expectContains("aggregate memory: slice copies blocked",
+                "s = 'x' * 10000\na = []\nfor i in range(9000):\n    a.append(s[:])\nprint(len(a))",
+                "حد الذاكرة التقديرية");
+        expectContains("aggregate memory: dict of big strings blocked",
+                "d = {}\nfor i in range(9000):\n    d[i] = 'x' * 10000\nprint(len(d))",
+                "حد الذاكرة التقديرية");
+        expect("modest repeated allocation still works",
+                "a = []\nfor i in range(100):\n    a.append('x' * 100)\nprint(len(a), len(a[0]))",
+                "100 100\n");
+        expectContains("nested tuple DAG hash blocked, no OOM",
+                "t = ('x',)\nfor i in range(40):\n    t = (t, t)\nprint(hash(t))",
+                "حد حجم المفتاح");
+        expectContains("nested tuple DAG set element blocked, no OOM",
+                "t = ('x',)\nfor i in range(40):\n    t = (t, t)\ns = {t}\nprint(len(s))",
+                "حد حجم المفتاح");
+        expect("ordinary nested tuple key works",
+                "d = {(1, (2, 3)): 'v'}\nprint(d[(1, (2, 3))], hash((1, 2)) == hash((1, 2)))",
+                "v True\n");
+        expectContains("percent format huge width blocked",
+                "print(len('%100000000s' % 'a'))", "حد طول النص");
+        expect("percent format width pads",
+                "print('[%5s][%-5s][%3d]' % ('ab', 'ab', 7))",
+                "[   ab][ab   ][  7]\n");
+        expectContains("pow overflow hard limit",
+                "print(10 ** 1000000)", "كبير");
+        expectContains("shift overflow hard limit",
+                "print(1 << 1000000)", "كبير");
+        expectContains("comprehension aggregate blocked",
+                "xs = [[0] * 1000 for i in range(1000)]\nprint(len(xs))", "حد");
+        expectContains("string repeat in comprehension aggregate blocked",
+                "xs = ['x' * 10000 for i in range(9000)]\nprint(len(xs))",
+                "حد الذاكرة التقديرية");
+        // trace memory: cumulative cap keeps retained snapshots bounded
+        MiniPython.Result traceCap = MiniPython.run(
+                "s = 'x' * 9000\nfor i in range(9000):\n    y = i\nprint(y)",
+                new MiniPython.Options().trace(true));
+        int traceChars = 0;
+        for (MiniPython.TraceStep step : traceCap.trace()) {
+            traceChars += step.output().length();
+            for (java.util.Map.Entry<String, String> en
+                    : step.variables().entrySet()) {
+                traceChars += en.getKey().length() + en.getValue().length();
+            }
+        }
+        check("trace retained chars within cumulative cap",
+                traceChars <= MiniPython.MAX_TRACE_CHARS,
+                "traceChars=" + traceChars);
+        check("trace cap does not break run output",
+                "8999\n".equals(traceCap.output()), traceCap.output());
+
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

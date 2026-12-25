@@ -45,6 +45,20 @@ import java.util.Set;
  */
 public final class QuizEngine {
 
+    /** حدود صلبة ضد التلاعب واستنزاف الذاكرة (بند فحص 16/18). */
+    public static final int MAX_QUESTIONS = 1000;
+    public static final int MAX_TEAMS = 128;
+    public static final int MAX_QUESTION_CHARS = 2000;
+    public static final int MAX_OPTION_CHARS = 500;
+    public static final int MAX_HINT_CHARS = 1000;
+    public static final int MAX_TEAM_NAME_CHARS = 100;
+    public static final int MAX_POINTS_PER_QUESTION = 100000;
+    /** أكبر تعديل يدوي واحد للنقاط عبر {@link #addPoints}. */
+    public static final int MAX_POINTS_DELTA = 100000;
+    /** سقف مطلق لمجموع نقاط أي فريق (موجبًا أو سالبًا). */
+    public static final int MAX_SCORE = 10000000;
+    public static final int MAX_TIMER_SECONDS = 3600;
+
     /** سؤال واحد: نص، 2-4 خيارات، مؤشر إجابة صحيحة (بدءًا من 0)، تلميح، نقاط. */
     public static final class Question {
         private final String text;
@@ -58,6 +72,13 @@ public final class QuizEngine {
             if (text == null || text.trim().isEmpty()) {
                 throw new IllegalArgumentException("question text must not be blank");
             }
+            if (text.length() > MAX_QUESTION_CHARS) {
+                throw new IllegalArgumentException(
+                        "question text too long: " + text.length());
+            }
+            if (hint != null && hint.length() > MAX_HINT_CHARS) {
+                throw new IllegalArgumentException("hint too long: " + hint.length());
+            }
             if (options == null || options.size() < 2 || options.size() > 4) {
                 throw new IllegalArgumentException("question must have 2 to 4 options");
             }
@@ -67,13 +88,17 @@ public final class QuizEngine {
                 if (option == null || option.trim().isEmpty()) {
                     throw new IllegalArgumentException("option must not be blank");
                 }
+                if (option.length() > MAX_OPTION_CHARS) {
+                    throw new IllegalArgumentException(
+                            "option too long: " + option.length());
+                }
                 copy.add(option);
             }
             if (correctIndex < 0 || correctIndex >= copy.size()) {
                 throw new IllegalArgumentException(
                         "correctIndex out of range: " + correctIndex);
             }
-            if (points <= 0 || points > 100000) {
+            if (points <= 0 || points > MAX_POINTS_PER_QUESTION) {
                 throw new IllegalArgumentException("points must be positive: " + points);
             }
             this.text = text;
@@ -90,7 +115,12 @@ public final class QuizEngine {
 
         public String getText() { return text; }
         public List<String> getOptions() { return options; }
+        /**
+         * للمضيف فقط (تأليف/حفظ/خلط): لا يُرسَل إلى الجمهور أو جهاز
+         * المستقبِل قبل الكشف؛ للعرض استخدم {@link PublicQuestion}.
+         */
         public int getCorrectIndex() { return correctIndex; }
+        /** للمضيف فقط؛ انظر {@link #getCorrectIndex()}. */
         public String getCorrectOption() { return options.get(correctIndex); }
         public String getHint() { return hint; }
         public boolean hasHint() { return !hint.trim().isEmpty(); }
@@ -98,8 +128,38 @@ public final class QuizEngine {
         public boolean isCorrect(int choiceIndex) { return choiceIndex == correctIndex; }
 
         @Override public String toString() {
-            return "Question{" + points + "pts, correct=" + (correctIndex + 1)
-                    + ", \"" + text + "\" " + options + "}";
+            // لا تكشف الإجابة الصحيحة في السجلات/التشخيص.
+            return "Question{" + points + "pts, \"" + text + "\" " + options + "}";
+        }
+    }
+
+    /**
+     * عرض آمن للجمهور/جهاز المستقبِل: نص وخيارات ونقاط فقط، بلا إجابة
+     * صحيحة ولا تلميح. {@link #getRevealedCorrectIndex()} يعيد -1 حتى
+     * يكشف المضيف الإجابة، وعندها فقط يحمل مؤشرها.
+     */
+    public static final class PublicQuestion {
+        private final String text;
+        private final List<String> options;
+        private final int points;
+        private final int revealedCorrectIndex;
+
+        private PublicQuestion(Question q, boolean revealed) {
+            this.text = q.text;
+            this.options = q.options;
+            this.points = q.points;
+            this.revealedCorrectIndex = revealed ? q.correctIndex : -1;
+        }
+
+        public String getText() { return text; }
+        public List<String> getOptions() { return options; }
+        public int getPoints() { return points; }
+        public boolean isRevealed() { return revealedCorrectIndex >= 0; }
+        /** مؤشر الإجابة بعد الكشف فقط، أو -1 قبله. */
+        public int getRevealedCorrectIndex() { return revealedCorrectIndex; }
+
+        @Override public String toString() {
+            return "PublicQuestion{" + points + "pts, \"" + text + "\" " + options + "}";
         }
     }
 
@@ -120,6 +180,11 @@ public final class QuizEngine {
     private final Map<String, Team> teams = new LinkedHashMap<String, Team>();
     private final Set<Integer> revealed = new HashSet<Integer>();
     private final Set<Integer> awarded = new HashSet<Integer>();
+    /** أسئلة مقفلة: مُنحت أو كُشفت إجابتها؛ لا نقاط ولا إجابات بعدها. */
+    private final Set<Integer> locked = new HashSet<Integer>();
+    /** محاولات كل سؤال بحسب اسم الفريق: محاولة واحدة لكل فريق. */
+    private final Map<Integer, Set<String>> attempts =
+            new LinkedHashMap<Integer, Set<String>>();
     private int currentIndex = -1;
 
     // العدّاد التنازلي (بالثواني). المضيف يستدعي tickSecond() كل ثانية.
@@ -137,6 +202,9 @@ public final class QuizEngine {
 
     public void addQuestion(Question question) {
         if (question == null) throw new IllegalArgumentException("question == null");
+        if (questions.size() >= MAX_QUESTIONS) {
+            throw new IllegalArgumentException("too many questions: " + MAX_QUESTIONS);
+        }
         questions.add(question);
         if (currentIndex < 0) currentIndex = 0;
     }
@@ -146,7 +214,13 @@ public final class QuizEngine {
         List<Question> copy = new ArrayList<Question>();
         for (Question q : toAdd) {
             if (q == null) throw new IllegalArgumentException("question == null");
+            if (copy.size() >= MAX_QUESTIONS) {
+                throw new IllegalArgumentException("too many questions: " + MAX_QUESTIONS);
+            }
             copy.add(q);
+        }
+        if (questions.size() + copy.size() > MAX_QUESTIONS) {
+            throw new IllegalArgumentException("too many questions: " + MAX_QUESTIONS);
         }
         for (Question q : copy) addQuestion(q);
     }
@@ -155,6 +229,8 @@ public final class QuizEngine {
         questions.clear();
         revealed.clear();
         awarded.clear();
+        locked.clear();
+        attempts.clear();
         currentIndex = -1;
         resetTimer();
     }
@@ -171,6 +247,21 @@ public final class QuizEngine {
     /** السؤال الحالي، أو null إذا لا أسئلة. */
     public Question current() {
         return currentIndex < 0 ? null : questions.get(currentIndex);
+    }
+
+    /** العرض الآمن للسؤال الحالي للجمهور، أو null إذا لا أسئلة. */
+    public PublicQuestion currentPublic() {
+        Question q = current();
+        return q == null ? null : new PublicQuestion(q, isRevealed());
+    }
+
+    /** عروض آمنة لكل الأسئلة (بلا إجابات قبل كشف كل سؤال). */
+    public List<PublicQuestion> getPublicQuestions() {
+        List<PublicQuestion> out = new ArrayList<PublicQuestion>(questions.size());
+        for (int i = 0; i < questions.size(); i++) {
+            out.add(new PublicQuestion(questions.get(i), revealed.contains(i)));
+        }
+        return Collections.unmodifiableList(out);
     }
 
     private Question requireCurrent() {
@@ -216,17 +307,29 @@ public final class QuizEngine {
 
     // ------------------------------------------------------- الإجابة والتلميح
 
+    /**
+     * فحص إجابة بعد الكشف/القفل فقط. قبل ذلك يرمي IllegalStateException
+     * حتى لا يكون أوراكل تخمين يكشف الصحيحة بمحاولات متكررة؛ مسار
+     * الإجابة أثناء اللعب هو {@link #answerForTeam(String, int)}.
+     */
     public boolean checkAnswer(int choiceIndex) {
-        return requireCurrent().isCorrect(choiceIndex);
+        Question q = requireCurrent();
+        if (!locked.contains(currentIndex)) {
+            throw new IllegalStateException(
+                    "answer is not revealed yet; use answerForTeam");
+        }
+        return q.isCorrect(choiceIndex);
     }
 
     /** يكشف إجابة السؤال الحالي ويعيد مؤشرها (بدءًا من 0). حالة الكشف تبقى لكل سؤال. */
     public int revealAnswer() {
         Question q = requireCurrent();
         revealed.add(currentIndex);
+        locked.add(currentIndex); // بعد الكشف لا نقاط ولا إجابات
         return q.getCorrectIndex();
     }
 
+    /** إخفاء بصري فقط: لا يفتح القفل ولا يعيد حق النقاط/الإجابة. */
     public void hideAnswer() {
         requireCurrent();
         revealed.remove(currentIndex);
@@ -238,6 +341,20 @@ public final class QuizEngine {
 
     public boolean isRevealed(int index) { return revealed.contains(index); }
 
+    /** هل السؤال الحالي مقفل (مُنح أو كُشف) فلا يقبل إجابة/نقاطًا؟ */
+    public boolean isCurrentLocked() {
+        return currentIndex >= 0 && locked.contains(currentIndex);
+    }
+
+    public boolean isLocked(int index) { return locked.contains(index); }
+
+    /** هل استنفد هذا الفريق محاولته الوحيدة على السؤال الحالي؟ */
+    public boolean hasTeamAttemptedCurrent(String teamName) {
+        if (teamName == null || currentIndex < 0) return false;
+        Set<String> tried = attempts.get(currentIndex);
+        return tried != null && tried.contains(teamName.trim());
+    }
+
     /** تلميح السؤال الحالي (قد يكون فارغًا). */
     public String currentHint() { return requireCurrent().getHint(); }
 
@@ -245,7 +362,10 @@ public final class QuizEngine {
 
     /** يضبط مدة العدّاد لكل سؤال (ثوانٍ، 0 = بلا عدّاد) ويعيد ضبطه موقوفًا. */
     public void setTimerDurationSeconds(int seconds) {
-        if (seconds < 0) throw new IllegalArgumentException("seconds < 0");
+        if (seconds < 0 || seconds > MAX_TIMER_SECONDS) {
+            throw new IllegalArgumentException(
+                    "seconds out of range 0.." + MAX_TIMER_SECONDS + ": " + seconds);
+        }
         timerDurationSeconds = seconds;
         resetTimer();
     }
@@ -284,8 +404,14 @@ public final class QuizEngine {
             throw new IllegalArgumentException("team name must not be blank");
         }
         String key = name.trim();
+        if (key.length() > MAX_TEAM_NAME_CHARS) {
+            throw new IllegalArgumentException("team name too long: " + key.length());
+        }
         Team team = teams.get(key);
         if (team == null) {
+            if (teams.size() >= MAX_TEAMS) {
+                throw new IllegalArgumentException("too many teams: " + MAX_TEAMS);
+            }
             team = new Team(key);
             teams.put(key, team);
         }
@@ -298,16 +424,37 @@ public final class QuizEngine {
         return Collections.unmodifiableList(new ArrayList<Team>(teams.values()));
     }
 
-    /** يضيف نقاطًا (قد تكون سالبة للخصم)؛ ينشئ الفريق إن لم يوجد. يعيد المجموع الجديد. */
+    /**
+     * تعديل يدوي من المضيف (قد يكون سالبًا للخصم) بحدود صلبة:
+     * |delta| ≤ {@link #MAX_POINTS_DELTA} والمجموع ضمن ±{@link #MAX_SCORE}.
+     * عند الرفض لا يتغيّر شيء ولا يُنشأ فريق جديد.
+     */
     public int addPoints(String teamName, int delta) {
+        if (delta > MAX_POINTS_DELTA || delta < -MAX_POINTS_DELTA) {
+            throw new IllegalArgumentException(
+                    "points delta out of range: " + delta);
+        }
+        if (teamName == null || teamName.trim().isEmpty()
+                || teamName.trim().length() > MAX_TEAM_NAME_CHARS) {
+            throw new IllegalArgumentException("team name must not be blank or too long");
+        }
+        Team existing = teams.get(teamName.trim());
+        long next = (long) (existing == null ? 0 : existing.score) + delta;
+        if (next > MAX_SCORE || next < -MAX_SCORE) {
+            throw new IllegalArgumentException("score out of range: " + next);
+        }
         Team team = addTeam(teamName);
-        team.score = Math.addExact(team.score, delta);
+        team.score = (int) next;
         return team.score;
     }
 
+    /** جولة جديدة: تصفير النقاط وفتح كل الأسئلة (كشف/قفل/محاولات). */
     public void resetScores() {
         for (Team team : teams.values()) team.score = 0;
         awarded.clear();
+        revealed.clear();
+        locked.clear();
+        attempts.clear();
     }
 
     /**
@@ -318,9 +465,11 @@ public final class QuizEngine {
     public int awardCurrentQuestionTo(String teamName) {
         Question q = requireCurrent();
         addTeam(teamName); // validate before consuming the award
-        if (awarded.contains(currentIndex)) return 0;
+        if (locked.contains(currentIndex) || awarded.contains(currentIndex)) return 0;
+        if (isTimeUp()) return 0; // انتهى الوقت: لا نقاط بعدها
         addPoints(teamName, q.getPoints());
         awarded.add(currentIndex);
+        locked.add(currentIndex);
         return q.getPoints();
     }
 
@@ -333,10 +482,39 @@ public final class QuizEngine {
      * (مرة واحدة للسؤال) ويعيد true؛ وإن أخطأت يعيد false دون نقاط أو كشف.
      */
     public boolean answerForTeam(String teamName, int choiceIndex) {
-        if (!checkAnswer(choiceIndex)) return false;
-        awardCurrentQuestionTo(teamName); // validates team before reveal
+        Question q = requireCurrent();
+        if (choiceIndex < 0 || choiceIndex >= q.getOptions().size()) {
+            throw new IllegalArgumentException(
+                    "choiceIndex out of range: " + choiceIndex);
+        }
+        if (teamName == null || teamName.trim().isEmpty()
+                || teamName.trim().length() > MAX_TEAM_NAME_CHARS) {
+            throw new IllegalArgumentException("team name must not be blank or too long");
+        }
+        String key = teamName.trim();
+        // تحقق مسبق حتى لا تُستهلك المحاولة عند رفض إداري (سقف فرق/نقاط).
+        Team existing = teams.get(key);
+        if (existing == null && teams.size() >= MAX_TEAMS) {
+            throw new IllegalArgumentException("too many teams: " + MAX_TEAMS);
+        }
+        if (existing != null
+                && (long) existing.score + q.getPoints() > MAX_SCORE) {
+            throw new IllegalArgumentException("score out of range");
+        }
+        if (locked.contains(currentIndex) || isTimeUp()) return false;
+        Set<String> tried = attempts.get(currentIndex);
+        if (tried != null && tried.contains(key)) return false; // محاولة واحدة
+        if (tried == null) {
+            tried = new HashSet<String>();
+            attempts.put(currentIndex, tried);
+        }
+        tried.add(key);
+        if (!q.isCorrect(choiceIndex)) return false;
+        // صحيحة: منح مرة واحدة ثم كشف وقفل. addTeam داخل المنح يتحقق
+        // من سقف الفرق قبل استهلاك المنح.
+        int granted = awardCurrentQuestionTo(key);
         revealAnswer();
-        return true;
+        return granted > 0;
     }
 
     /** الفرق مرتبة تنازليًا بالنقاط، وعند التعادل أبجديًا بالاسم. */
@@ -403,6 +581,8 @@ public final class QuizEngine {
     private void afterShuffle() {
         revealed.clear();
         awarded.clear();
+        locked.clear();
+        attempts.clear();
         currentIndex = questions.isEmpty() ? -1 : 0;
         resetTimer();
     }
@@ -452,7 +632,7 @@ public final class QuizEngine {
         for (int i = 0; i < lines.length; i++) {
             String trimmed = lines[i].trim();
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
-            if (result.size() >= 1000) throw new IllegalArgumentException("too many questions");
+            if (result.size() >= MAX_QUESTIONS) throw new IllegalArgumentException("too many questions");
             try {
                 // نحلّل السطر كما هو (دون قصّ) حتى تبقى مسافات الحقول محفوظة.
                 result.add(parseLine(lines[i]));

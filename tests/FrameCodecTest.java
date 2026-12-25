@@ -44,7 +44,7 @@ public class FrameCodecTest {
         String a = FrameCodec.verificationNumber("123456", "nonce-a");
         String b = FrameCodec.verificationNumber("123456", "nonce-a");
         String c = FrameCodec.verificationNumber("123456", "nonce-b");
-        check("verification number is 4 digits", a.matches("\\d{4}"));
+        check("verification number is 6 digits", a.matches("\\d{6}"));
         check("verification number deterministic", a.equals(b));
         check("verification number changes with nonce", !a.equals(c));
 
@@ -67,7 +67,29 @@ public class FrameCodecTest {
         java.util.Locale.setDefault(new java.util.Locale("ar", "EG"));
         String vn = FrameCodec.verificationNumber("123456", "nonce-a");
         java.util.Locale.setDefault(prev);
-        check("verification ascii digits", vn.matches("[0-9]{4}"));
+        check("verification ascii digits", vn.matches("[0-9]{6}"));
+
+        // Two-nonce verification binds both phones; nonce helper is strong.
+        String v1 = FrameCodec.verificationNumber("12345678", "nonce-a", "nonce-b");
+        String v2 = FrameCodec.verificationNumber("12345678", "nonce-a", "nonce-c");
+        String v3 = FrameCodec.verificationNumber("12345678", "nonce-b", "nonce-a");
+        check("two-nonce verification is 6 digits", v1.matches("[0-9]{6}"));
+        check("two-nonce verification changes with responder nonce", !v1.equals(v2));
+        check("two-nonce verification is order-sensitive", !v1.equals(v3));
+        String n1 = FrameCodec.newNonceHex();
+        String n2 = FrameCodec.newNonceHex();
+        check("nonce is 128-bit hex", n1.matches("[0-9a-f]{32}"));
+        check("nonces are random", !n1.equals(n2));
+        // Tight handshake cap rejects an oversized announced frame.
+        ByteArrayOutputStream big = new ByteArrayOutputStream();
+        DataOutputStream bigOut = new DataOutputStream(big);
+        bigOut.writeInt(100000);
+        boolean capThrew = false;
+        try {
+            FrameCodec.readFrame(new DataInputStream(
+                    new ByteArrayInputStream(big.toByteArray())), 4096);
+        } catch (Exception e) { capThrew = true; }
+        check("handshake frame cap enforced", capThrew);
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
 }

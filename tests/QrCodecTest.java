@@ -172,6 +172,45 @@ public class QrCodecTest {
         checkThrows("short salt rejected",
                 () -> QrCodec.encodePairing("192.168.1.5", 80, "1", new byte[4]));
 
+        // ---- Full offer payload: sid/exp/epoch + Wi-Fi Direct ----
+        long exp = 1_800_000_000_000L;
+        String full = QrCodec.encodePairing("192.168.43.1", 47123,
+                "ABCDEFGHJKMNPQRSTVWX", salt, "sid-abc_123", exp, 7,
+                "DIRECT-WALIBRA-ABC123", "passphrase-1234");
+        QrCodec.PairingInfo fullInfo = QrCodec.parsePairing(full);
+        check("full payload sid/exp/epoch round-trip",
+                "sid-abc_123".equals(fullInfo.sessionId())
+                        && fullInfo.expiresAtMs() == exp && fullInfo.epoch() == 7);
+        check("full payload wifi round-trip",
+                "DIRECT-WALIBRA-ABC123".equals(fullInfo.wifiName())
+                        && "passphrase-1234".equals(fullInfo.wifiPassphrase())
+                        && fullInfo.hasWifi());
+        check("full payload fits QR capacity",
+                full.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                        <= QrCodec.MAX_PAYLOAD_BYTES);
+        check("full payload matrix round-trip",
+                "sid-abc_123".equals(QrCodec.decodePairingMatrix(
+                        QrCodec.encodePairingMatrix("192.168.43.1", 47123,
+                                "ABCDEFGHJKMNPQRSTVWX", salt, "sid-abc_123", exp, 7,
+                                "DIRECT-WALIBRA-ABC123", "passphrase-1234")).sessionId()));
+        check("unexpired QR accepted", !fullInfo.isExpired(exp - 1000, 0));
+        check("expired QR rejected before connecting",
+                fullInfo.isExpired(exp + 1000, 0));
+        check("clock skew allowance honoured",
+                !fullInfo.isExpired(exp + 1000, 120000));
+        check("legacy payload without exp treated as expired",
+                info.isExpired(0, 120000) && info.sessionId() == null
+                        && !info.hasWifi());
+        check("toString hides wifi passphrase",
+                !fullInfo.toString().contains("passphrase-1234"));
+        checkThrows("duplicate sid rejected", () -> QrCodec.parsePairing(
+                full + "&sid=other"));
+        checkThrows("bad exp rejected", () -> QrCodec.parsePairing(
+                "WALIBRA://192.168.1.5:8765?code=1&exp=soon"));
+        checkThrows("wifi name without passphrase rejected",
+                () -> QrCodec.encodePairing("192.168.1.5", 80, "123456", salt,
+                        "sid", exp, 1, "DIRECT-WALIBRA-X", null));
+
         // ---- QR matrix encoding ----
         boolean[][] small = QrCodec.encodeMatrix("HELLO");
         check("short payload is version 1 (21x21)", small.length == 21 && small[0].length == 21);
@@ -340,6 +379,21 @@ public class QrCodecTest {
         }
         check("tilted code with noise decodes",
                 pairingText.equals(QrCodec.decodeGrayscale(noisy)));
+
+        // Pure noise is rejected cleanly (IllegalArgumentException, not
+        // an index error from an out-of-range size hypothesis).
+        int[][] noiseOnly = new int[700][700];
+        java.util.Random noiseRng = new java.util.Random(1);
+        for (int y = 0; y < 700; y++)
+            for (int x = 0; x < 700; x++)
+                noiseOnly[y][x] = noiseRng.nextBoolean() ? 0 : 255;
+        boolean cleanReject = false;
+        try {
+            QrCodec.decodeGrayscale(noiseOnly);
+        } catch (IllegalArgumentException e) {
+            cleanReject = true;
+        }
+        check("noise-only image rejected cleanly", cleanReject);
 
         check("ascii rendering has quiet zone",
                 QrCodec.toAscii(small, 1).split("\n")[0].trim().isEmpty()

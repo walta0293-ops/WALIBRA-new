@@ -16,7 +16,12 @@ import java.util.List;
  * <p>Pairing text format:
  * {@code WALIBRA://192.168.1.5:8765?code=123456}, optionally with
  * {@code &salt=<base64url>} carrying the {@link SecureChannel} salt so
- * the scanning phone can derive the same keys. The code is a secret:
+ * the scanning phone can derive the same keys, plus the offer
+ * lifecycle fields {@code &sid=..&exp=<epoch-ms>&epoch=..} (the
+ * SessionGuard session id / expiry / epoch, so a stale QR is rejected
+ * before connecting) and the Wi-Fi Direct group credentials
+ * {@code &wn=DIRECT-..&wp=<passphrase>}. The code (a high-entropy QR
+ * secret, not the typed digit code) and the passphrase are secrets:
  * show this QR only to the phone being paired, and expire it quickly.
  *
  * <p>The QR encoder is a real QR Code generator (byte mode, UTF-8,
@@ -62,12 +67,36 @@ public final class QrCodec {
         private final int port;
         private final String code;
         private final byte[] salt; // may be null
+        private final String sessionId; // may be null (legacy payload)
+        private final long expiresAtMs; // 0 = legacy payload, no expiry carried
+        private final long epoch; // 0 = legacy payload
+        private final String wifiName; // may be null
+        private final String wifiPassphrase; // may be null
 
         public PairingInfo(String host, int port, String code, byte[] salt) {
+            this(host, port, code, salt, null, 0, 0, null, null);
+        }
+
+        public PairingInfo(String host, int port, String code, byte[] salt,
+                           String sessionId, long expiresAtMs, long epoch,
+                           String wifiName, String wifiPassphrase) {
             this.host = validateHost(host);
             this.port = validatePort(port);
             this.code = validateCode(code);
             this.salt = validateSalt(salt);
+            this.sessionId = validateOptionalToken(sessionId, "session id", 64);
+            if (expiresAtMs < 0 || epoch < 0) {
+                throw new IllegalArgumentException("exp/epoch must not be negative");
+            }
+            this.expiresAtMs = expiresAtMs;
+            this.epoch = epoch;
+            this.wifiName = validateOptionalToken(wifiName, "wifi name", 32);
+            this.wifiPassphrase =
+                    validateOptionalToken(wifiPassphrase, "wifi passphrase", 63);
+            if ((wifiName == null) != (wifiPassphrase == null)) {
+                throw new IllegalArgumentException(
+                        "wifi name and passphrase must come together");
+            }
         }
 
         /** IPv4, hostname, or IPv6 literal (without brackets). */
@@ -78,10 +107,34 @@ public final class QrCodec {
         /** SecureChannel salt, or null if the payload carried none. */
         public byte[] salt() { return salt == null ? null : salt.clone(); }
         public boolean hasSalt() { return salt != null; }
+        /** SessionGuard session id, or null for a legacy payload. */
+        public String sessionId() { return sessionId; }
+        /** Offer expiry (epoch ms), or 0 for a legacy payload. */
+        public long expiresAtMs() { return expiresAtMs; }
+        /** Offer epoch, or 0 for a legacy payload. */
+        public long epoch() { return epoch; }
+        /** Wi-Fi Direct group name (DIRECT-..), or null if not carried. */
+        public String wifiName() { return wifiName; }
+        /** Wi-Fi Direct group passphrase (secret), or null. */
+        public String wifiPassphrase() { return wifiPassphrase; }
+        public boolean hasWifi() { return wifiName != null; }
+        /**
+         * True when this QR is already stale at {@code nowMs} (with a
+         * small clock-skew allowance): reject it before connecting.
+         * Legacy payloads without an expiry are treated as expired
+         * here, so new pairings never silently accept them.
+         */
+        public boolean isExpired(long nowMs, long clockSkewMs) {
+            return expiresAtMs <= 0 || nowMs > expiresAtMs + Math.max(0, clockSkewMs);
+        }
 
         @Override public String toString() {
             return "PairingInfo{" + host + ":" + port + ", code=***, salt="
-                    + (salt == null ? "none" : salt.length + " bytes") + "}";
+                    + (salt == null ? "none" : salt.length + " bytes")
+                    + ", sid=" + sessionId + ", exp=" + expiresAtMs
+                    + ", epoch=" + epoch
+                    + ", wifi=" + (wifiName == null ? "none" : wifiName + "/***")
+                    + "}";
         }
     }
 
@@ -92,17 +145,36 @@ public final class QrCodec {
 
     /** As above, plus {@code &salt=<base64url>} when a salt is given. */
     public static String encodePairing(String host, int port, String code, byte[] salt) {
-        String h = validateHost(host);
-        int p = validatePort(port);
-        String c = validateCode(code);
-        byte[] s = validateSalt(salt);
+        return encodePairing(host, port, code, salt, null, 0, 0, null, null);
+    }
+
+    /**
+     * Full pairing payload: code (QR secret) + salt + offer lifecycle
+     * ({@code sid}/{@code exp}/{@code epoch}) + optional Wi-Fi Direct
+     * group name/passphrase. Null/zero optional fields are omitted.
+     */
+    public static String encodePairing(String host, int port, String code, byte[] salt,
+                                       String sessionId, long expiresAtMs, long epoch,
+                                       String wifiName, String wifiPassphrase) {
+        // PairingInfo validates every field (including wifi pairing).
+        PairingInfo info = new PairingInfo(host, port, code, salt,
+                sessionId, expiresAtMs, epoch, wifiName, wifiPassphrase);
         StringBuilder sb = new StringBuilder();
         sb.append(SCHEME).append("://");
-        if (h.indexOf(':') >= 0) sb.append('[').append(h).append(']');
-        else sb.append(h);
-        sb.append(':').append(p);
-        sb.append("?code=").append(percentEncode(c));
-        if (s != null) sb.append("&salt=").append(base64UrlEncode(s));
+        if (info.host.indexOf(':') >= 0) sb.append('[').append(info.host).append(']');
+        else sb.append(info.host);
+        sb.append(':').append(info.port);
+        sb.append("?code=").append(percentEncode(info.code));
+        if (info.salt != null) sb.append("&salt=").append(base64UrlEncode(info.salt));
+        if (info.sessionId != null) {
+            sb.append("&sid=").append(percentEncode(info.sessionId));
+        }
+        if (info.expiresAtMs > 0) sb.append("&exp=").append(info.expiresAtMs);
+        if (info.epoch > 0) sb.append("&epoch=").append(info.epoch);
+        if (info.wifiName != null) {
+            sb.append("&wn=").append(percentEncode(info.wifiName));
+            sb.append("&wp=").append(percentEncode(info.wifiPassphrase));
+        }
         return sb.toString();
     }
 
@@ -156,8 +228,12 @@ public final class QrCodec {
 
         String code = null;
         byte[] salt = null;
+        String sessionId = null, wifiName = null, wifiPassphrase = null;
+        long expiresAtMs = 0, epoch = 0;
         boolean seenSalt = false;
         boolean seenVersion = false;
+        boolean seenSid = false, seenExp = false, seenEpoch = false;
+        boolean seenWifiName = false, seenWifiPass = false;
         if (query.isEmpty()) throw new IllegalArgumentException("pairing query is empty");
         for (String pair : query.split("&", -1)) {
             int eq = pair.indexOf('=');
@@ -180,12 +256,44 @@ public final class QrCodec {
                     }
                     seenVersion = true;
                     break;
+                case "sid":
+                    if (seenSid) throw new IllegalArgumentException("duplicate sid parameter");
+                    seenSid = true;
+                    sessionId = percentDecode(value);
+                    break;
+                case "exp":
+                    if (seenExp) throw new IllegalArgumentException("duplicate exp parameter");
+                    seenExp = true;
+                    expiresAtMs = parseNonNegativeLong(value, "exp");
+                    break;
+                case "epoch":
+                    if (seenEpoch) {
+                        throw new IllegalArgumentException("duplicate epoch parameter");
+                    }
+                    seenEpoch = true;
+                    epoch = parseNonNegativeLong(value, "epoch");
+                    break;
+                case "wn":
+                    if (seenWifiName) {
+                        throw new IllegalArgumentException("duplicate wn parameter");
+                    }
+                    seenWifiName = true;
+                    wifiName = percentDecode(value);
+                    break;
+                case "wp":
+                    if (seenWifiPass) {
+                        throw new IllegalArgumentException("duplicate wp parameter");
+                    }
+                    seenWifiPass = true;
+                    wifiPassphrase = percentDecode(value);
+                    break;
                 default:
                     throw new IllegalArgumentException("unknown pairing parameter: " + key);
             }
         }
         if (code == null) throw new IllegalArgumentException("pairing payload has no code");
-        return new PairingInfo(host, port, code, salt);
+        return new PairingInfo(host, port, code, salt, sessionId,
+                expiresAtMs, epoch, wifiName, wifiPassphrase);
     }
 
     private static String validateHost(String host) {
@@ -262,6 +370,36 @@ public final class QrCodec {
                     "salt must be " + SecureChannel.SALT_BYTES + "-64 bytes");
         }
         return salt.clone();
+    }
+
+    private static String validateOptionalToken(String value, String what, int max) {
+        if (value == null) return null;
+        if (value.isEmpty() || value.length() > max) {
+            throw new IllegalArgumentException(what + " must be 1-" + max + " characters");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException(what + " has whitespace/control characters");
+            }
+        }
+        return value;
+    }
+
+    private static long parseNonNegativeLong(String value, String what) {
+        if (value.isEmpty() || value.length() > 19) {
+            throw new IllegalArgumentException("bad " + what + ": " + value);
+        }
+        for (int i = 0; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) {
+                throw new IllegalArgumentException("bad " + what + ": " + value);
+            }
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("bad " + what + ": " + value);
+        }
     }
 
     private static String percentEncode(String s) {
@@ -421,6 +559,15 @@ public final class QrCodec {
     /** QR matrix carrying the pairing payload (with salt if given). */
     public static boolean[][] encodePairingMatrix(String host, int port, String code, byte[] salt) {
         return encodeMatrix(encodePairing(host, port, code, salt));
+    }
+
+    /** QR matrix carrying the full payload (offer lifecycle + Wi-Fi). */
+    public static boolean[][] encodePairingMatrix(String host, int port, String code,
+                                                  byte[] salt, String sessionId,
+                                                  long expiresAtMs, long epoch,
+                                                  String wifiName, String wifiPassphrase) {
+        return encodeMatrix(encodePairing(host, port, code, salt, sessionId,
+                expiresAtMs, epoch, wifiName, wifiPassphrase));
     }
 
     /** Renders a matrix to grayscale luminance (0 dark, 255 light) with quiet zone. */
@@ -848,8 +995,54 @@ public final class QrCodec {
         try {
             return decodePerspective(dark);
         } catch (IllegalArgumentException perspectiveFailure) {
-            return decodeAxisAligned(dark, perspectiveFailure);
+            try {
+                return decodeAxisAligned(dark, perspectiveFailure);
+            } catch (IllegalArgumentException axisFailure) {
+                // A code rotated in the plane (e.g. ~35 degrees) defeats
+                // the axis-aligned finder scan: its horizontal/vertical
+                // run ratios through a finder centre are no longer
+                // 1:1:3:1:1. Orientation is modulo 90 degrees (the
+                // matrix decoder accepts 90-degree rotations), so
+                // retrying the perspective detector on the image rotated
+                // by 15-degree steps leaves at most 7.5 degrees of
+                // residual rotation, which the finder scan tolerates.
+                // Only reached when both detectors already failed, and
+                // format/RS checks still gate every candidate, so this
+                // cannot turn a non-QR image into a false decode.
+                for (int degrees = 15; degrees < 90; degrees += 15) {
+                    try {
+                        return decodePerspective(rotateBinary(dark, degrees));
+                    } catch (IllegalArgumentException rotatedFailure) {
+                        // try the next orientation
+                    }
+                }
+                throw axisFailure;
+            }
         }
+    }
+
+    /** Nearest-neighbour rotation of a binary image by {@code degrees}. */
+    private static boolean[][] rotateBinary(boolean[][] dark, int degrees) {
+        int height = dark.length, width = dark[0].length;
+        double rad = Math.toRadians(degrees);
+        double cos = Math.cos(rad), sin = Math.sin(rad);
+        int newWidth = (int) Math.ceil(Math.abs(width * cos) + Math.abs(height * sin));
+        int newHeight = (int) Math.ceil(Math.abs(width * sin) + Math.abs(height * cos));
+        boolean[][] out = new boolean[newHeight][newWidth];
+        double cx = (width - 1) / 2.0, cy = (height - 1) / 2.0;
+        double ncx = (newWidth - 1) / 2.0, ncy = (newHeight - 1) / 2.0;
+        for (int y = 0; y < newHeight; y++) {
+            for (int x = 0; x < newWidth; x++) {
+                // Inverse-map the output pixel into the source image.
+                double dx = x - ncx, dy = y - ncy;
+                int sx = (int) Math.round(cx + dx * cos + dy * sin);
+                int sy = (int) Math.round(cy - dx * sin + dy * cos);
+                if (sx >= 0 && sy >= 0 && sx < width && sy < height) {
+                    out[y][x] = dark[sy][sx];
+                }
+            }
+        }
+        return out;
     }
 
     /** Original bounding-box sampler; needs a roughly axis-aligned code. */
@@ -1000,6 +1193,7 @@ public final class QrCodec {
         // can be several modules off, so search wide and keep several
         // distinct candidates as separate homography hypotheses; the
         // function-pattern score sorts the true one to the top.
+        if (sizes.isEmpty()) return; // leg/module estimate outside v1-v10
         List<Finder> alignments = new ArrayList<>();
         int medianSize = new ArrayList<>(sizes).get(sizes.size() / 2);
         if (medianSize >= 25) {

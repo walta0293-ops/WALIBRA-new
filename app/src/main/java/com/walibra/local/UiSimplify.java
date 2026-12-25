@@ -344,4 +344,163 @@ public final class UiSimplify {
             if (q.isEmpty() || m[0].contains(q) || m[1].contains(query.trim())) out.add(m);
         return out;
     }
+
+    // ---- إصلاحات تحكم 7.0: منطق نقي قابل للاختبار (watchdog/صامت/زمني/أمان/RTL) ----
+
+    /** نبضة كل ثانيتين تكفي؛ الخمول القصير لا يقطع اتصالًا سليمًا أبدًا. */
+    public static final long PING_INTERVAL_MS = 2000;
+    /** بعد ١٢ث خمول نبدأ السؤال (probe)، لا القطع. */
+    public static final long WATCHDOG_SOFT_MS = 12000;
+    /** القطع بعد ٢٤ث خمول فقط وبعد محاولتي سؤال على الأقل. */
+    public static final long WATCHDOG_HARD_MS = 24000;
+    public static final int WATCHDOG_OK = 0, WATCHDOG_PROBE = 1, WATCHDOG_CUT = 2;
+
+    /**
+     * قرار المراقب: أي حركة (مشهد/نبضة/جزء ملف/حالة) تُصفّر الخمول في
+     * المستدعي. هنا: خمول < SOFT = سليم، بينهما = اسأل كل ثانيتين،
+     * وفوق HARD = اقطع فقط إن سألنا مرتين على الأقل، وإلا اسأل أولًا.
+     * هكذا لا يُقطع اتصال سليم لمجرد هدوء البث أو تأخر نبضة واحدة.
+     */
+    public static int watchdogAction(long nowMs, long lastActivityMs,
+                                     long lastProbeMs, int probesSent) {
+        if (lastActivityMs <= 0 || nowMs <= lastActivityMs) return WATCHDOG_OK;
+        long idle = nowMs - lastActivityMs;
+        if (idle < WATCHDOG_SOFT_MS) return WATCHDOG_OK;
+        if (idle >= WATCHDOG_HARD_MS && probesSent >= 2) return WATCHDOG_CUT;
+        if (lastProbeMs <= 0 || nowMs - lastProbeMs >= PING_INTERVAL_MS)
+            return WATCHDOG_PROBE;
+        return WATCHDOG_OK; // بانتظار رد السؤال الأخير، لا قطع متعجل
+    }
+
+    /** توقف نقل: إرسال/استقبال جارٍ بلا أي تقدم منذ ١٥ث. */
+    public static final long TRANSFER_STALL_MS = 15000;
+    public static boolean transferStalled(long nowMs, long lastProgressMs,
+                                          boolean transferring, boolean connected) {
+        return transferring && connected && lastProgressMs > 0
+                && nowMs - lastProgressMs > TRANSFER_STALL_MS;
+    }
+
+    /** المسار د صامت بصري: لا صوت ولا نغمة ولا اهتزاز ولا تنبيه سمعي. */
+    public static boolean isSilentPath(String soundPath) {
+        return soundPath != null && (soundPath.startsWith("د")
+                || soundPath.contains("صامت بصري"));
+    }
+    /** الصوت مسموح فقط خارج المسار الصامت وخارج الطوارئ/الاستراحة. */
+    public static boolean soundAllowed(String soundPath, boolean emergency, boolean breakMode) {
+        return !isSilentPath(soundPath) && !emergency && !breakMode;
+    }
+    /** الطوارئ أو الاستراحة يخفيان الفيديو ويوقفان كل الوسائط فعليًا. */
+    public static boolean mediaHidden(boolean emergency, boolean breakMode) {
+        return emergency || breakMode;
+    }
+
+    /**
+     * خط زمني مستقل لكل منطقة: epoch المنطقة نفسها إن وُجدت، وإلا epoch
+     * المشهد (توافق مع المشاهد القديمة). جدولة منطقة لا تُصفّر غيرها.
+     */
+    public static boolean timelineVisible(long nowMs, long regionEpochMs, long sceneEpochMs,
+                                          int startSec, int endSec, int repeatSec) {
+        long epoch = regionEpochMs > 0 ? regionEpochMs : sceneEpochMs;
+        if (epoch <= 0) return true;
+        long t = (nowMs - epoch) / 1000;
+        if (t < 0) return startSec <= 0;
+        if (repeatSec > 0) t = t % repeatSec;
+        if (t < Math.max(0, startSec)) return false;
+        return endSec == 0 || t < endSec;
+    }
+
+    /** مناطق أمان تيك توك على مسرح 1080×1920: {x,y,w,h} لكل منطقة محجوبة. */
+    public static int[][] safeZoneRects(int stageW, int stageH) {
+        return new int[][]{
+            {0, 0, stageW, stageH * 180 / 1920},                       // أعلى: عنوان/بحث
+            {stageW * 880 / 1080, stageH * 900 / 1920,
+             stageW - stageW * 880 / 1080, stageH * 850 / 1920},       // يمين: أزرار التفاعل
+            {0, stageH * 1500 / 1920, stageW * 760 / 1080,
+             stageH - stageH * 1500 / 1920}                            // أسفل: تعليقات/وصف
+        };
+    }
+    /**
+     * يزيح مستطيل منطقة ليخرج من مناطق الأمان قدر الإمكان (يُطبَّق على
+     * المستقبل أيضًا، لا المعاينة فقط). يعيد {x,y} جديدين داخل المسرح.
+     */
+    public static int[] clampToSafeZone(int x, int y, int w, int h, int stageW, int stageH) {
+        int top = stageH * 180 / 1920;
+        int bottomLimit = stageH * 1500 / 1920;
+        int rightLimit = stageW * 880 / 1080;
+        int nx = Math.max(0, Math.min(x, Math.max(0, stageW - w)));
+        int ny = Math.max(top, y);
+        if (h <= bottomLimit - top) ny = Math.min(ny, bottomLimit - h);
+        // إن دخلت منطقة أزرار اليمين، أزحها يسارًا إن اتسعت.
+        if (ny + h > stageH * 900 / 1920 && nx + w > rightLimit && w <= rightLimit)
+            nx = rightLimit - w;
+        ny = Math.max(0, Math.min(ny, Math.max(0, stageH - h)));
+        return new int[]{nx, ny};
+    }
+
+    /** انتهاء QR/رمز الاقتران (١٠ دقائق) والجلسة (١٢ ساعة) — واجهات موجودة أصلًا. */
+    public static final long PAIRING_TTL_MS = 10 * 60 * 1000L;
+    public static final long SESSION_TTL_MS = 12 * 60 * 60 * 1000L;
+    public static boolean isExpired(long nowMs, long expiresAtMs) {
+        return expiresAtMs > 0 && nowMs >= expiresAtMs;
+    }
+    public static long remainingMs(long nowMs, long expiresAtMs) {
+        return expiresAtMs <= 0 ? Long.MAX_VALUE : Math.max(0, expiresAtMs - nowMs);
+    }
+
+    /** هل في النص حرف عربي؟ (لاختيار اتجاه RTL دون كسر النص قطعة واحدة) */
+    public static boolean hasArabic(String text) {
+        if (text == null) return false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if ((c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F)
+                    || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * عزل ثنائي الاتجاه: يلفّ مقاطع الأرقام/الإنجليزية داخل نص عربي
+     * بعازلَي FSI/PDI حتى لا تقفز علامات الترقيم والنسب، ويبقي العربية
+     * نفسها قطعة واحدة متصلة كما هي (لا تقطيع حروف ولا إعادة تشكيل).
+     * نص بلا عربي يرجع كما هو.
+     */
+    public static String bidiIsolate(String text) {
+        if (text == null || text.isEmpty() || !hasArabic(text)) return text == null ? "" : text;
+        StringBuilder out = new StringBuilder(text.length() + 8);
+        int i = 0, n = text.length();
+        while (i < n) {
+            char c = text.charAt(i);
+            boolean ltrRun = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z');
+            if (!ltrRun) { out.append(c); i++; continue; }
+            int j = i;
+            while (j < n) {
+                char d = text.charAt(j);
+                boolean inRun = (d >= '0' && d <= '9') || (d >= 'A' && d <= 'Z')
+                        || (d >= 'a' && d <= 'z') || d == '.' || d == ',' || d == ':'
+                        || d == '/' || d == '%' || d == '-' || d == '+' || d == '_'
+                        || d == '@' || d == '#';
+                if (!inRun) break;
+                j++;
+            }
+            // لا نضمّ علامة ترقيم أخيرة إلى المقطع المعزول.
+            int end = j;
+            while (end > i && ".,:;!?".indexOf(text.charAt(end - 1)) >= 0) end--;
+            out.append('\u2068').append(text, i, end).append('\u2069');
+            out.append(text, end, j);
+            i = j;
+        }
+        return out.toString();
+    }
+
+    /**
+     * إيقاع المؤقّت الموحّد: حركة حقيقية = ٢٥٠ms، اتصال هادئ = ثانية،
+     * بلا دور/خلفية = ثانيتان. لا إعادة رسم كل ٥٠٠ms بلا سبب.
+     */
+    public static long tickDelayMs(boolean foreground, boolean animated, boolean connected) {
+        if (!foreground) return 2000;
+        if (animated) return 250;
+        return connected ? 1000 : 2000;
+    }
 }

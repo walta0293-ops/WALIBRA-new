@@ -27,6 +27,11 @@ public class VideoPlanTest {
         return Math.abs(outRatio - srcRatio) / srcRatio < 0.02;
     }
 
+    private static boolean throwsIae(Runnable r) {
+        try { r.run(); return false; }
+        catch (IllegalArgumentException e) { return true; }
+    }
+
     public static void main(String[] args) {
         long mb = 1024L * 1024;
         // 1080p30, 60s, ~90MB, 12Mbps video + 128kbps audio, H.264.
@@ -221,6 +226,49 @@ public class VideoPlanTest {
         check("scale 1080p to 854 long side", scaled[0] == 854 && scaled[1] == 480);
         int[] unscaled = VideoPlan.scaleToLongSide(320, 240, 1920);
         check("scale never upscales", unscaled[0] == 320 && unscaled[1] == 240);
+
+        // --- بند 18: حدود صلبة لمدخلات مصطنعة ---
+        check("oversized source dimension rejected", throwsIae(
+                () -> src(VideoPlan.MAX_SOURCE_DIMENSION + 1, 100, 1000, 0, 0, 30, 0, false, 0, null)));
+        check("oversized source pixels rejected", throwsIae(
+                () -> src(7680, 4321, 1000, 0, 0, 30, 0, false, 0, null)));
+        check("oversized duration rejected", throwsIae(
+                () -> src(640, 480, VideoPlan.MAX_DURATION_MS + 1, 0, 0, 30, 0, false, 0, null)));
+        check("oversized size rejected", throwsIae(
+                () -> src(640, 480, 1000, VideoPlan.MAX_SOURCE_SIZE_BYTES + 1, 0, 30, 0, false, 0, null)));
+        check("oversized bitrates/fps rejected",
+                throwsIae(() -> src(640, 480, 1000, 0,
+                        VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS + 1, 30, 0, false, 0, null))
+                && throwsIae(() -> src(640, 480, 1000, 0, 0,
+                        VideoPlan.MAX_SOURCE_FRAME_RATE + 1, 0, false, 0, null))
+                && throwsIae(() -> src(640, 480, 1000, 0, 0, 30,
+                        VideoPlan.MAX_SOURCE_AUDIO_BITRATE_BPS + 1, true, 0, null)));
+        check("max legitimate 8K source accepted",
+                src(7680, 4320, 60_000, 500 * mb, 80_000_000, 60, 320_000, true, 0,
+                        "video/avc").width == 7680);
+        check("estimate saturates instead of overflowing",
+                VideoPlan.estimateSizeBytes(Long.MAX_VALUE, Integer.MAX_VALUE,
+                        Integer.MAX_VALUE) == VideoPlan.MAX_SOURCE_SIZE_BYTES);
+        check("oversized target rejected",
+                throwsIae(() -> VideoPlan.forTargetSize(hd,
+                        VideoPlan.MAX_SOURCE_SIZE_BYTES + 1))
+                && throwsIae(() -> VideoPlan.needsCompression(hd,
+                        VideoPlan.MAX_SOURCE_SIZE_BYTES + 1)));
+        check("scale rejects crafted dimensions", throwsIae(
+                () -> VideoPlan.scaleToLongSide(Integer.MAX_VALUE, 100, 854)));
+        check("evenAtLeast clamps huge values",
+                VideoPlan.evenAtLeast(Integer.MAX_VALUE) == VideoPlan.MAX_LONG_SIDE);
+        VideoPlan cappedPlan = VideoPlan.forQuality(
+                src(7680, 4320, VideoPlan.MAX_DURATION_MS, VideoPlan.MAX_SOURCE_SIZE_BYTES,
+                        VideoPlan.MAX_SOURCE_VIDEO_BITRATE_BPS, 480,
+                        VideoPlan.MAX_SOURCE_AUDIO_BITRATE_BPS, true, 0, "video/avc"),
+                VideoPlan.Quality.HIGH);
+        check("plan from maxed source stays within output caps",
+                cappedPlan.width <= VideoPlan.MAX_LONG_SIDE
+                        && cappedPlan.videoBitrateBps <= VideoPlan.MAX_VIDEO_BITRATE_BPS
+                        && cappedPlan.frameRate <= VideoPlan.MAX_FRAME_RATE
+                        && cappedPlan.estimatedSizeBytes >= 0
+                        && cappedPlan.estimatedSizeBytes <= VideoPlan.MAX_SOURCE_SIZE_BYTES);
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }

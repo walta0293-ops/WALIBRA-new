@@ -97,10 +97,12 @@ public class QuizEngineTest {
         // --- التلميح وكشف الإجابة ---
         check("hint of current", "مدينة جبلية".equals(engine.currentHint()));
         check("not revealed initially", !engine.isRevealed());
-        check("checkAnswer correct/wrong",
-                engine.checkAnswer(1) && !engine.checkAnswer(0));
+        checkThrows("checkAnswer before reveal is not a guessing oracle",
+                () -> engine.checkAnswer(1));
         check("revealAnswer returns correct index and marks revealed",
                 engine.revealAnswer() == 1 && engine.isRevealed());
+        check("checkAnswer correct/wrong after reveal",
+                engine.checkAnswer(1) && !engine.checkAnswer(0));
         engine.next();
         check("reveal state is per question", !engine.isRevealed() && engine.isRevealed(0));
         engine.previous();
@@ -133,29 +135,36 @@ public class QuizEngineTest {
         game.addTeam("الأحمر");
         game.addTeam("الأزرق");
         check("re-adding team returns same team", game.getTeams().size() == 2);
-        check("wrong answer: no points, no reveal",
+        check("wrong answer: no points, no reveal, team locked out",
                 !game.answerForTeam("الأحمر", 0)
+                        && game.getTeam("الأحمر").getScore() == 0 && !game.isRevealed()
+                        && game.hasTeamAttemptedCurrent("الأحمر"));
+        check("same team cannot brute-force retry same question",
+                !game.answerForTeam("الأحمر", 1)
                         && game.getTeam("الأحمر").getScore() == 0 && !game.isRevealed());
-        check("correct answer: points + reveal",
-                game.answerForTeam("الأحمر", 1)
-                        && game.getTeam("الأحمر").getScore() == 10 && game.isRevealed());
+        check("correct answer by other team: points + reveal + lock",
+                game.answerForTeam("الأزرق", 1)
+                        && game.getTeam("الأزرق").getScore() == 10 && game.isRevealed()
+                        && game.isCurrentLocked());
         check("same question cannot be awarded twice",
-                game.awardCurrentQuestionTo("الأزرق") == 0
-                        && game.getTeam("الأزرق").getScore() == 0);
+                game.awardCurrentQuestionTo("الأحمر") == 0
+                        && game.getTeam("الأحمر").getScore() == 0);
+        check("answer after lock returns false even if correct",
+                !game.answerForTeam("الأحمر", 1));
         game.next();
         check("award next question to other team",
-                game.awardCurrentQuestionTo("الأزرق") == 5
-                        && game.getTeam("الأزرق").getScore() == 5);
+                game.awardCurrentQuestionTo("الأحمر") == 5
+                        && game.getTeam("الأحمر").getScore() == 5);
         check("addPoints creates team and can deduct",
                 game.addPoints("الأخضر", 20) == 20 && game.addPoints("الأخضر", -5) == 15);
         List<Team> ranking = game.getRanking();
         check("ranking sorted by score desc",
                 ranking.size() == 3
                         && "الأخضر".equals(ranking.get(0).getName())
-                        && "الأحمر".equals(ranking.get(1).getName())
-                        && "الأزرق".equals(ranking.get(2).getName()));
+                        && "الأزرق".equals(ranking.get(1).getName())
+                        && "الأحمر".equals(ranking.get(2).getName()));
         check("leader is top team", game.leader() == ranking.get(0));
-        game.addPoints("الأزرق", 10); // يتعادل مع الأخضر بـ15
+        game.addPoints("الأزرق", 5); // يتعادل مع الأخضر بـ15 (10+5)
         ranking = game.getRanking();
         check("tie broken alphabetically by name",
                 ranking.get(0).getScore() == 15 && ranking.get(1).getScore() == 15
@@ -259,6 +268,77 @@ public class QuizEngineTest {
                 sh.getCurrentIndex() == 1 && sh.isCurrentAwarded() == false);
         sh.previous();
         check("shuffleOptions no double award", sh.awardCurrentQuestionTo("Red") == 0);
+        // --- بند 16/18: كشف مؤقّت، قفل، حدود نقاط وأحجام ---
+        QuizEngine pub = sample();
+        QuizEngine.PublicQuestion pq = pub.currentPublic();
+        check("public view hides correct answer and hint before reveal",
+                pq != null && pq.getRevealedCorrectIndex() == -1 && !pq.isRevealed()
+                        && pq.getOptions().size() == 4 && pq.getPoints() == 10
+                        && !pq.toString().contains("correct"));
+        check("question toString does not leak correct index",
+                !pub.current().toString().contains("correct"));
+        pub.revealAnswer();
+        check("public view shows correct only after reveal",
+                pub.currentPublic().getRevealedCorrectIndex() == 1);
+        check("no points after reveal (answer already known)",
+                pub.awardCurrentQuestionTo("Red") == 0);
+        pub.hideAnswer();
+        check("hideAnswer does not unlock points/answers",
+                pub.isCurrentLocked() && pub.awardCurrentQuestionTo("Red") == 0
+                        && !pub.answerForTeam("Red", 1));
+        pub.resetScores();
+        check("resetScores starts a new round (unlock + re-award)",
+                !pub.isCurrentLocked() && pub.awardCurrentQuestionTo("Red") == 10);
+        check("public list hides unrevealed answers",
+                pub.getPublicQuestions().get(1).getRevealedCorrectIndex() == -1);
+
+        QuizEngine timed = sample();
+        timed.setTimerDurationSeconds(1);
+        timed.startTimer();
+        timed.tickSecond();
+        check("no answer/points after time up",
+                timed.isTimeUp() && !timed.answerForTeam("Red", 1)
+                        && timed.awardCurrentQuestionTo("Red") == 0
+                        && (timed.getTeam("Red") == null
+                                || timed.getTeam("Red").getScore() == 0));
+        checkThrows("timer duration capped",
+                () -> timed.setTimerDurationSeconds(QuizEngine.MAX_TIMER_SECONDS + 1));
+        checkThrows("choice index out of range rejected",
+                () -> sample().answerForTeam("Red", 99));
+
+        QuizEngine bounds = sample();
+        checkThrows("addPoints delta capped",
+                () -> bounds.addPoints("Red", QuizEngine.MAX_POINTS_DELTA + 1));
+        check("rejected addPoints creates no team", bounds.getTeam("Red") == null);
+        bounds.addPoints("Red", QuizEngine.MAX_POINTS_DELTA);
+        checkThrows("score cap enforced without partial change",
+                () -> {
+                    for (int i = 0; i < 200; i++) {
+                        bounds.addPoints("Red", QuizEngine.MAX_POINTS_DELTA);
+                    }
+                });
+        check("score never exceeds cap",
+                bounds.getTeam("Red").getScore() <= QuizEngine.MAX_SCORE);
+        checkThrows("oversized question text rejected", () -> new Question(
+                "س".repeat(QuizEngine.MAX_QUESTION_CHARS + 1),
+                Arrays.asList("أ", "ب"), 0));
+        checkThrows("oversized option rejected", () -> new Question("س؟",
+                Arrays.asList("أ".repeat(QuizEngine.MAX_OPTION_CHARS + 1), "ب"), 0));
+        checkThrows("oversized hint rejected", () -> new Question("س؟",
+                Arrays.asList("أ", "ب"), 0,
+                "ت".repeat(QuizEngine.MAX_HINT_CHARS + 1), 10));
+        QuizEngine many = new QuizEngine();
+        List<Question> bulk = new ArrayList<Question>();
+        for (int i = 0; i < QuizEngine.MAX_QUESTIONS + 1; i++) {
+            bulk.add(new Question("س" + i + "؟", Arrays.asList("أ", "ب"), 0));
+        }
+        checkThrows("question count capped atomically",
+                () -> many.addQuestions(bulk));
+        check("rejected bulk add added nothing", many.size() == 0);
+        QuizEngine teamCap = new QuizEngine();
+        for (int i = 0; i < QuizEngine.MAX_TEAMS; i++) teamCap.addTeam("t" + i);
+        checkThrows("team count capped", () -> teamCap.addTeam("one-too-many"));
+
         System.out.println("---");
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) {

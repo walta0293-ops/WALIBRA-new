@@ -69,9 +69,20 @@ public final class VideoPlan {
             if (width <= 0 || height <= 0) {
                 throw new IllegalArgumentException("أبعاد الفيديو غير صالحة");
             }
+            if (width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION
+                    || (long) width * height > MAX_SOURCE_PIXELS) {
+                throw new IllegalArgumentException(
+                        "أبعاد الفيديو أكبر من الحد الآمن: " + width + "x" + height);
+            }
             if (durationMs < 0 || sizeBytes < 0 || videoBitrateBps < 0
                     || frameRate < 0 || audioBitrateBps < 0) {
                 throw new IllegalArgumentException("قيم مصدر الفيديو لا يجوز أن تكون سالبة");
+            }
+            if (durationMs > MAX_DURATION_MS || sizeBytes > MAX_SOURCE_SIZE_BYTES
+                    || videoBitrateBps > MAX_SOURCE_VIDEO_BITRATE_BPS
+                    || audioBitrateBps > MAX_SOURCE_AUDIO_BITRATE_BPS
+                    || frameRate > MAX_SOURCE_FRAME_RATE) {
+                throw new IllegalArgumentException("قيم مصدر الفيديو أكبر من الحد الآمن");
             }
             this.width = width;
             this.height = height;
@@ -104,6 +115,14 @@ public final class VideoPlan {
         }
     }
 
+    /** حدود صلبة لمدخلات المصدر (بند 18): ملف مصطنع لا يفيض الحساب/الذاكرة. */
+    public static final int MAX_SOURCE_DIMENSION = 16384;
+    public static final long MAX_SOURCE_PIXELS = 7680L * 4320L;
+    public static final long MAX_DURATION_MS = 24L * 60 * 60 * 1000;
+    public static final long MAX_SOURCE_SIZE_BYTES = 16L * 1024 * 1024 * 1024;
+    public static final int MAX_SOURCE_VIDEO_BITRATE_BPS = 200_000_000;
+    public static final int MAX_SOURCE_AUDIO_BITRATE_BPS = 2_000_000;
+    public static final int MAX_SOURCE_FRAME_RATE = 480;
     public static final int MIN_DIMENSION = 16;
     public static final int MAX_LONG_SIDE = 1920;
     public static final long MAX_PIXELS = 1920L * 1088L;
@@ -208,6 +227,9 @@ public final class VideoPlan {
     public static VideoPlan forTargetSize(SourceInfo src, long targetBytes) {
         if (src == null) throw new IllegalArgumentException("معلومات المصدر مفقودة");
         if (targetBytes <= 0) throw new IllegalArgumentException("الحجم المستهدف يجب أن يكون موجبًا");
+        if (targetBytes > MAX_SOURCE_SIZE_BYTES) {
+            throw new IllegalArgumentException("الحجم المستهدف أكبر من الحد الآمن");
+        }
         if (src.durationMs <= 0) {
             throw new IllegalArgumentException("لا يمكن التخطيط لحجم مستهدف دون معرفة مدة الفيديو");
         }
@@ -275,6 +297,9 @@ public final class VideoPlan {
     public static boolean needsCompression(SourceInfo src, long targetBytes) {
         if (src == null) throw new IllegalArgumentException("معلومات المصدر مفقودة");
         if (targetBytes <= 0) throw new IllegalArgumentException("الحجم المستهدف يجب أن يكون موجبًا");
+        if (targetBytes > MAX_SOURCE_SIZE_BYTES) {
+            throw new IllegalArgumentException("الحجم المستهدف أكبر من الحد الآمن");
+        }
         if (!src.isAvc()) return true;
         if (src.sizeBytes > 0) return src.sizeBytes > targetBytes * 1.02;
         // الحجم مجهول: قارن التقدير الحالي بالمستهدف إن عُرفت المدة والمعدّل.
@@ -310,8 +335,16 @@ public final class VideoPlan {
     /** تقدير حجم ملف MP4 من المدة ومعدّلي الفيديو والصوت، مع عبء الحاوية. */
     public static long estimateSizeBytes(long durationMs, int videoBitrateBps, int audioBitrateBps) {
         if (durationMs <= 0 || videoBitrateBps < 0 || audioBitrateBps < 0) return 0;
-        double bytes = (videoBitrateBps + (double) audioBitrateBps) * durationMs / 8000.0;
-        return Math.round(bytes * CONTAINER_OVERHEAD);
+        // تشبّع آمن بدل فيض: مدخلات مصطنعة ضخمة تعطي سقفًا لا قيمة سالبة/ملفوفة.
+        long cappedDuration = Math.min(durationMs, MAX_DURATION_MS);
+        double bytes = (Math.min(videoBitrateBps, MAX_SOURCE_VIDEO_BITRATE_BPS)
+                + (double) Math.min(audioBitrateBps, MAX_SOURCE_AUDIO_BITRATE_BPS))
+                * cappedDuration / 8000.0;
+        double estimate = bytes * CONTAINER_OVERHEAD;
+        if (!(estimate >= 0) || estimate > MAX_SOURCE_SIZE_BYTES) {
+            return MAX_SOURCE_SIZE_BYTES;
+        }
+        return Math.round(estimate);
     }
 
     // ---------- أدوات الأبعاد والمعدّل ----------
@@ -325,6 +358,11 @@ public final class VideoPlan {
     public static int[] scaleToLongSide(int width, int height, int maxLongSide) {
         if (width <= 0 || height <= 0 || maxLongSide <= 0) {
             throw new IllegalArgumentException("أبعاد غير صالحة للتصغير");
+        }
+        if (width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION
+                || (long) width * height > MAX_SOURCE_PIXELS) {
+            throw new IllegalArgumentException(
+                    "أبعاد أكبر من الحد الآمن للتصغير: " + width + "x" + height);
         }
         int cap = Math.min(maxLongSide, MAX_LONG_SIDE);
         double scale = Math.min(1.0, (double) cap / Math.max(width, height));
@@ -343,6 +381,7 @@ public final class VideoPlan {
 
     /** أقرب عدد زوجي لا يقل عن الحد الأدنى لأبعاد H.264 العملية. */
     public static int evenAtLeast(int value) {
+        if (value > MAX_LONG_SIDE) value = MAX_LONG_SIDE;
         int even = (value % 2 == 0) ? value : value - 1;
         return Math.max(MIN_DIMENSION, even);
     }
