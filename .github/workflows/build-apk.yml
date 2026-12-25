@@ -23,6 +23,15 @@ jobs:
           # The default package list includes the removed "tools" package,
           # which fails with cmdline-tools 16. Install only what build.sh needs.
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate bundled assets
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install Pillow numpy
+          python tools/generate_bundled_assets.py
       - name: Run all tests
         run: |
           mkdir -p build/test-classes
