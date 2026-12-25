@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
 import android.media.*;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
@@ -40,7 +41,7 @@ public class MainActivity extends Activity {
     final List<String> phrases = new ArrayList<>(Arrays.asList("أهلًا وسهلًا بكم","شكرًا لدعمكم","اكتبوا إجاباتكم في التعليقات","نعود بعد لحظات","إلى اللقاء في بث قادم"));
     final List<String> msgLog = new ArrayList<>(), questionQueue = new ArrayList<>();
     boolean safeZones=false, locked=false, gridOn=false, pointerMode=false, oneHand=false;
-    float ttsRate=1f, ttsPitch=1f; boolean duckMusic=true, speaking=false;
+    float ttsRate=1f, ttsPitch=1f; boolean duckMusic=true, speaking=false; float musicVolume=1f;
     volatile float soundLevel=0f; volatile long soundLevelUntil=0;
     String receiverStatus="لم تصل حالة المستقبل بعد", lastRtt="—";
     long pingSentAt=0, quizDeadline=0, playlistNextAt=0, lastStatusSent=0;
@@ -113,6 +114,20 @@ public class MainActivity extends Activity {
     VideoCompressor.Handle compressHandle;
     final List<String> assistQueue = new ArrayList<>();
     int quizTimerSec = 0; boolean quizTimerRun = false;
+    // 25 Dec control redesign: one section at a time, prepare-on-stage,
+    // separate removal, dedupe/ack, customizable searchable buttons.
+    String controlSection = "prepare";
+    boolean prepareMode = false, receiverHasScene = false, touchLock = false;
+    long lastAckedSceneVersion = 0;
+    String lastSentSceneBody = "";
+    LinearLayout prepareBar, topBar, bottomNav, quickBar; ScrollView panelScroll;
+    final Map<String,String> buttonLabels = new HashMap<>();
+    final Map<String,Integer> buttonSizes = new HashMap<>();
+    final List<String> buttonOrder = new ArrayList<>();
+    final Set<String> hiddenButtons = new HashSet<>();
+    // 7.0: أقسام «متقدم» المفتوحة حاليًا (تُطوى افتراضيًا، لا حذف).
+    final Set<String> advancedOpen = new HashSet<>();
+    LinearLayout advBox; Button advToggle;
 
     static JSONObject defaultScene() {
         try {
@@ -184,32 +199,48 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::tick, 500);
     }
 
+    void immersive(boolean on) {
+        int flags = on ? (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE) : 0;
+        getWindow().getDecorView().setSystemUiVisibility(flags);
+        if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+    }
     void showHome() {
-        role = Role.NONE;
+        role = Role.NONE; immersive(false);
         ScrollView sv = new ScrollView(this);
-        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(Color.WHITE);
-        l.addView(title("WALIBRA", 44, NAVY));
+        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(UiSimplify.BG);
+        l.addView(logoView());
+        l.addView(title("WALIBRA", 44, UiSimplify.NAVY));
         l.addView(label("لوحة البث الصامت — دون وجه ودون صوتك الحقيقي، ودون نت بين الجهازين.", 18));
-        l.addView(label("١ اختر دور هذا الجهاز  ٢ اقترن بالرمز  ٣ اختر قالبًا وابث", 16));
+        l.addView(label(UiSimplify.stepsFor("home"), 16));
         l.addView(bigBtn("جهاز مرسل — التحكم والكتابة", v -> startSender()));
         l.addView(bigBtn("جهاز مستقبل — العرض النظيف للبث", v -> startReceiver()));
         l.addView(bigBtn("جهاز واحد — مسرح وجدولة وتحكم عائم", v -> startSingle()));
-        l.addView(bigBtn("افحص صوت بثك — مسارات أ–د وسجل توافق", v -> showSoundCheck()));
-        l.addView(bigBtn("المكتبة المدمجة داخل التطبيق (دون نت)", v -> showLibraryInfo()));
-        l.addView(label("تنبيه صادق: وصول الصوت الداخلي إلى جمهور تيك توك لا يُدّعى قبل إثباته على جهازك في «فحص الصوت».", 14));
+        l.addView(bigBtn("الإعدادات", v -> showSettings()));
+        addAdvancedTo(l, "home", () -> {
+            panel.addView(bigBtn("افحص صوت بثك — مسارات أ–د وسجل توافق", v -> showSoundCheck()));
+            panel.addView(bigBtn("المكتبة المدمجة داخل التطبيق (دون نت)", v -> showLibraryInfo()));
+            panel.addView(label("تنبيه صادق: وصول الصوت الداخلي إلى جمهور تيك توك لا يُدّعى قبل إثباته على جهازك في «فحص الصوت».", 14));
+        });
         sv.addView(l); setContentView(sv);
     }
 
     void buildStageUi(boolean withPanel) {
-        root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
+        root = new FrameLayout(this); root.setBackgroundColor(role == Role.RECEIVER && !receiverHasScene ? Color.WHITE : Color.BLACK);
+        immersive(role == Role.RECEIVER);
         stage = new StageView(this);
         root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
         videoView = new VideoView(this); videoView.setVisibility(View.GONE);
         root.addView(videoView, new FrameLayout.LayoutParams(10, 10));
         status = new TextView(this); status.setTextColor(Color.WHITE);
-        status.setBackgroundColor(0xAA0B1F3A); status.setPadding(20, 10, 20, 10); status.setTextSize(15);
-        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        root.addView(status, sp);
+        status.setBackgroundColor(0xAA14304F); status.setPadding(20, 10, 20, 10); status.setTextSize(15);
+        status.setLineSpacing(0, 1.15f);
+        if (!withPanel) {
+            FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            root.addView(status, sp);
+        }
         // Transfer progress + clear retry, visible only when needed.
         LinearLayout prog = col(); prog.setBackgroundColor(0xCC0B1F3A); prog.setPadding(24, 16, 24, 16);
         progressLabel = new TextView(this); progressLabel.setTextColor(Color.WHITE); progressLabel.setTextSize(16);
@@ -222,23 +253,67 @@ public class MainActivity extends Activity {
         pp.setMargins(24, 24, 24, 140);
         root.addView(prog, pp);
         if (withPanel) {
-            ScrollView sv = new ScrollView(this);
-            panel = col(); panel.setBackgroundColor(0xF2FFFFFF); panel.setPadding(28, 28, 28, 28);
+            // شريط علوي واحد: الحالة + زر إرسال كبير + إزالة حمراء وحدها.
+            topBar = row(); topBar.setBackgroundColor(0xE614304F); topBar.setPadding(12, 8, 12, 8);
+            status.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 2));
+            topBar.addView(status);
+            Button sendTop = btn("عرض الآن", v -> { pushScene(); toast("أُرسل المشهد"); });
+            sendTop.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+            sendTop.setTextColor(Color.WHITE); sendTop.setTextSize(19);
+            topBar.addView(sendTop);
+            Button removeTop = btn("إزالة", v -> showRemovalDialog());
+            removeTop.setBackground(rounded(UiSimplify.REMOVE_RED, UiSimplify.REMOVE_RED));
+            removeTop.setTextColor(Color.WHITE); removeTop.setTextSize(19);
+            topBar.addView(removeTop);
+            root.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+            // لوحة سفلية واحدة لكل قسم؛ المعاينة في المنتصف لا تختفي.
+            ScrollView sv = new ScrollView(this); panelScroll = sv;
+            panel = col(); panel.setBackgroundColor(UiSimplify.BG); panel.setPadding(28, 20, 28, 28);
             sv.addView(panel);
-            root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
-            floatBtn = bigBtn("إظهار / إخفاء التحكم", v -> sv.setVisibility(sv.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-            FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-            fp.bottomMargin = 150;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            FrameLayout.LayoutParams svp = new FrameLayout.LayoutParams(-1, (int) (screenH * 0.52f), Gravity.BOTTOM);
+            svp.bottomMargin = 272; // فوق الأزرار العائمة والتنقل السفلي
+            root.addView(sv, svp);
+            floatBtn = btn("إظهار / إخفاء التحكم", v -> {
+                boolean show = sv.getVisibility() != View.VISIBLE;
+                sv.setVisibility(show ? View.VISIBLE : View.GONE);
+                if (quickBar != null) quickBar.setVisibility(show ? View.VISIBLE : View.GONE);
+                if (bottomNav != null) bottomNav.setVisibility(show ? View.VISIBLE : View.GONE);
+            });
+            FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            fp.topMargin = 150; fp.rightMargin = 12; fp.leftMargin = 12;
             root.addView(floatBtn, fp);
-            LinearLayout quick = row();
-            quick.setBackgroundColor(0xCC0B1F3A);
-            quick.addView(btn("ترحيب", v -> speakMode("أهلًا وسهلًا بكم في بثّنا الصامت", true, false)));
-            quick.addView(btn("شكر", v -> speakMode("شكرًا لدعمكم وتفاعلكم", true, false)));
-            quick.addView(btn("استراحة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
-            quick.addView(btn("ختام", v -> speakMode("إلى اللقاء في بث قادم بإذن الله", true, false)));
-            quick.addView(btn("طوارئ", v -> { putScene("emergency", !scene.optBoolean("emergency")); pushScene(); }));
+            // أزرار عائمة سريعة فوق أي قسم.
+            quickBar = row();
+            quickBar.setBackgroundColor(0xCC14304F);
+            quickBar.addView(btn("ترحيب", v -> speakMode("أهلًا وسهلًا بكم في بثّنا الصامت", true, false)));
+            quickBar.addView(btn("شكر", v -> speakMode("شكرًا لدعمكم وتفاعلكم", true, false)));
+            quickBar.addView(btn("استراحة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
+            quickBar.addView(btn("ختام", v -> speakMode("إلى اللقاء في بث قادم بإذن الله", true, false)));
+            quickBar.addView(btn("طوارئ", v -> { putScene("emergency", !scene.optBoolean("emergency")); pushScene(); }));
             FrameLayout.LayoutParams qp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-            root.addView(quick, qp);
+            qp.bottomMargin = 136;
+            root.addView(quickBar, qp);
+            // أزرار سفلية ثابتة: التجهيز، نصوص، فيديو وصوت، صور، المزيد.
+            bottomNav = row(); bottomNav.setBackgroundColor(UiSimplify.NAVY); bottomNav.setPadding(8, 8, 8, 8);
+            root.addView(bottomNav, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            buildBottomNav();
+            prepareBar = col(); prepareBar.setBackgroundColor(0xE614304F); prepareBar.setPadding(18,14,18,14);
+            TextView prepLabel = label("١ اسحب العنصر  ٢ اقرص بإصبعين للحجم  ٣ أرسل", 15);
+            prepLabel.setTextColor(Color.WHITE);
+            prepareBar.addView(prepLabel);
+            LinearLayout pr = row();
+            pr.addView(btn("إرسال الآن", v -> { pushScene(); toast("أُرسل المشهد"); }));
+            pr.addView(btn("حذف المحدد", v -> { deleteRegion(); }));
+            pr.addView(btn("رجوع للتحكم", v -> setPrepareMode(false)));
+            prepareBar.addView(pr);
+            LinearLayout pr2 = row();
+            pr2.addView(btn("تكبير", v -> resizeSelected(40)));
+            pr2.addView(btn("تصغير", v -> resizeSelected(-40)));
+            prepareBar.addView(pr2);
+            prepareBar.setVisibility(View.GONE);
+            FrameLayout.LayoutParams pbp = new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
+            root.addView(prepareBar, pbp);
             buildPanel();
         } else {
             stage.setOnClickListener(v -> { if (!scene.optBoolean("lock"))
@@ -252,6 +327,7 @@ public class MainActivity extends Activity {
                 return true;
             });
         }
+        if (role == Role.RECEIVER && !receiverHasScene) status.setVisibility(View.GONE);
         setContentView(root);
         refresh();
     }
@@ -275,23 +351,76 @@ public class MainActivity extends Activity {
     LinearLayout col() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
     LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); return l; }
     TextView title(String t, int sp, int c) { TextView v = new TextView(this); v.setText(t); v.setTextSize(sp); v.setTextColor(c); v.setGravity(Gravity.CENTER); return v; }
-    TextView label(String t, int sp) { TextView v = new TextView(this); v.setText(t); v.setTextSize(sp); v.setTextColor(0xFF222222); v.setPadding(8, 12, 8, 8); return v; }
-    TextView head(String t) { TextView v = label(t, 20); v.setTextColor(NAVY); v.setTypeface(Typeface.DEFAULT_BOLD); return v; }
-    Button bigBtn(String t, View.OnClickListener c) {
-        Button b = new Button(this); b.setText(t); b.setTextSize(17); b.setAllCaps(false);
-        b.setMinHeight(120); b.setOnClickListener(c);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(8, 8, 8, 8); b.setLayoutParams(p);
+    TextView label(String t, int sp) {
+        TextView v = new TextView(this); v.setText(t); v.setTextSize(sp);
+        v.setTextColor(UiSimplify.TEXT); v.setPadding(8, 12, 8, 8);
+        v.setLineSpacing(0, 1.2f); // عربي مشكّل قطعة واحدة، بلا قصّ
+        return v;
+    }
+    TextView head(String t) { TextView v = label(t, 20); v.setTextColor(UiSimplify.NAVY); v.setTypeface(Typeface.DEFAULT_BOLD); return v; }
+    GradientDrawable rounded(int fill, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill); d.setCornerRadius(28f); d.setStroke(3, stroke);
+        return d;
+    }
+    // زر كبير واضح: تسمية قصيرة (أو اسم المستخدم المعدّل)، نص يلتف ولا يُقص.
+    Button makeBtn(String t, View.OnClickListener c, boolean big) {
+        loadButtonPrefs();
+        Button b = new Button(this);
+        String custom = buttonLabels.get(t);
+        b.setText(custom != null && !custom.trim().isEmpty() ? custom : UiSimplify.shortLabel(t));
+        b.setTag(t);
+        b.setTextSize(buttonSizes.getOrDefault(t, big ? 18 : 16));
+        b.setAllCaps(false); b.setSingleLine(false); b.setEllipsize(null);
+        b.setGravity(Gravity.CENTER); b.setPadding(20, 16, 20, 16);
+        b.setLineSpacing(0, 1.15f);
+        if (big) { b.setBackground(rounded(UiSimplify.NAVY, UiSimplify.NAVY)); b.setTextColor(Color.WHITE); }
+        else { b.setBackground(rounded(UiSimplify.SURFACE, UiSimplify.BORDER)); b.setTextColor(UiSimplify.NAVY); }
+        if (hiddenButtons.contains(t)) b.setVisibility(View.GONE);
+        b.setMinHeight(big ? 144 : 120); b.setOnClickListener(c);
+        LinearLayout.LayoutParams p = big ? new LinearLayout.LayoutParams(-1, -2)
+                : new LinearLayout.LayoutParams(0, -2, 1);
+        p.setMargins(6, 6, 6, 6); b.setLayoutParams(p);
         return b;
     }
-    Button btn(String t, View.OnClickListener c) {
-        Button b = new Button(this); b.setText(t); b.setTextSize(15); b.setAllCaps(false); b.setOnClickListener(c);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1); p.setMargins(4, 4, 4, 4); b.setLayoutParams(p);
-        return b;
-    }
+    Button bigBtn(String t, View.OnClickListener c) { return makeBtn(t, c, true); }
+    Button btn(String t, View.OnClickListener c) { return makeBtn(t, c, false); }
     EditText input(String hint, String val) {
         EditText e = new EditText(this); e.setHint(hint); e.setText(val); e.setTextSize(16);
+        e.setTextColor(UiSimplify.TEXT); e.setPadding(24, 18, 24, 18);
+        e.setBackground(rounded(UiSimplify.SURFACE, UiSimplify.BORDER));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(8, 6, 8, 6); e.setLayoutParams(p);
         return e;
+    }
+    // ---- «متقدم» قابل للطي/الفتح: يخفي ولا يحذف أي ميزة ----
+    void beginAdvanced(String key) {
+        advBox = col(); advBox.setPadding(14, 14, 14, 14);
+        advBox.setBackground(rounded(UiSimplify.SURFACE_MUTED, UiSimplify.BORDER));
+        boolean open = advancedOpen.contains(key);
+        advBox.setVisibility(open ? View.VISIBLE : View.GONE);
+        advToggle = bigBtn("متقدم", null);
+        advToggle.setVisibility(View.VISIBLE); // زر المتقدم نفسه لا يُخفى أبدًا
+        advToggle.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+        advToggle.setText(UiSimplify.advancedToggleLabel(open));
+        final LinearLayout box = advBox; final Button toggle = advToggle; final String k = key;
+        toggle.setOnClickListener(v -> {
+            boolean now = UiSimplify.toggleAdvanced(advancedOpen, k);
+            box.setVisibility(now ? View.VISIBLE : View.GONE);
+            toggle.setText(UiSimplify.advancedToggleLabel(now));
+        });
+    }
+    /** يبني جزءًا متقدمًا داخل صندوق «متقدم» الحالي (panel يُبدَّل مؤقتًا). */
+    void advancedPart(Runnable build) {
+        LinearLayout real = panel; panel = advBox;
+        try { build.run(); } finally { panel = real; }
+    }
+    void endAdvanced() {
+        advancedPart(this::buildCommonAdvanced);
+        panel.addView(advToggle); panel.addView(advBox);
+    }
+    void addAdvancedTo(LinearLayout parent, String key, Runnable build) {
+        beginAdvanced(key); advancedPart(build);
+        parent.addView(advToggle); parent.addView(advBox);
     }
     void toast(String t) { ui.post(() -> Toast.makeText(this, t, Toast.LENGTH_LONG).show()); }
     void setStatus(String t) { ui.post(() -> { if (status != null) status.setText(t); }); }
@@ -336,177 +465,716 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- sender panel ----------
+    void buildBottomNav() {
+        if (bottomNav == null) return;
+        bottomNav.removeAllViews();
+        for (int i = 0; i < UiSimplify.BOTTOM_NAV_KEYS.length; i++) {
+            String key = UiSimplify.BOTTOM_NAV_KEYS[i];
+            Button b = btn(UiSimplify.BOTTOM_NAV_LABELS[i],
+                    v -> { controlSection = key; buildPanel(); });
+            if (controlSection.equals(key)
+                    || (key.equals("video") && controlSection.equals("audio"))) {
+                b.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+                b.setTextColor(Color.WHITE);
+            }
+            bottomNav.addView(b);
+        }
+    }
+    /** زر الإزالة الأحمر: إزالة منفصلة لكل عنصر، والكل وحده. */
+    void showRemovalDialog() {
+        String[] names = new String[UiSimplify.REMOVAL_OPTIONS.length];
+        for (int i = 0; i < names.length; i++) names[i] = UiSimplify.REMOVAL_OPTIONS[i][0];
+        new AlertDialog.Builder(this).setTitle("إزالة — كل عنصر وحده")
+                .setItems(names, (d, w) -> {
+                    String kind = UiSimplify.REMOVAL_OPTIONS[w][1];
+                    if (kind.equals("element")) showElementsDelete();
+                    else removeKind(kind);
+                }).setNegativeButton("إلغاء", null).show();
+    }
+    void showSettings() {
+        String[] opts = {"الأداء: " + perfMode, "مسار الصوت: " + soundPath,
+                "فحص الصوت", "المكتبة المدمجة", "سجل التراخيص",
+                oneHand ? "يد واحدة: مفعّلة" : "يد واحدة: موقفة"};
+        new AlertDialog.Builder(this).setTitle("الإعدادات").setItems(opts, (d, w) -> {
+            switch (w) {
+                case 0: cyclePerf(null); break;
+                case 1: cycleSoundPath(null); break;
+                case 2: showSoundCheck(); break;
+                case 3: showLibraryInfo(); break;
+                case 4: showLicenses(); break;
+                case 5: oneHand = !oneHand; toast(oneHand ? "وضع اليد الواحدة مفعّل" : "أُوقف وضع اليد الواحدة"); break;
+            }
+        }).setNegativeButton("إغلاق", null).show();
+    }
+    /** شعار WALIBRA مرسوم: W فضي/أزرق، أقواس واي فاي، حلقة مدارية، زر تشغيل. */
+    View logoView() {
+        View v = new View(this) {
+            @Override protected void onDraw(Canvas cv) {
+                super.onDraw(cv);
+                float w = getWidth(), h = getHeight(), cx = w / 2f;
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                p.setColor(0xFF0B1F3A);
+                cv.drawRoundRect(6, 6, w - 6, h - 6, 64, 64, p);
+                p.setStyle(Paint.Style.STROKE); p.setColor(0xFF38BDF8); p.setStrokeWidth(7);
+                cv.save(); cv.translate(cx, h * 0.46f); cv.rotate(-18);
+                cv.drawOval(-w * 0.42f, -h * 0.16f, w * 0.42f, h * 0.16f, p); cv.restore();
+                p.setStrokeWidth(10); p.setStrokeCap(Paint.Cap.ROUND);
+                for (int i = 0; i < 3; i++) {
+                    float r = 34 + i * 30;
+                    cv.drawArc(cx - r, h * 0.30f - r, cx + r, h * 0.30f + r, 215, 110, false, p);
+                }
+                p.setStyle(Paint.Style.FILL); p.setColor(0xFF38BDF8);
+                cv.drawCircle(cx, h * 0.30f, 11, p);
+                p.setColor(0xFFE8EEF4); p.setTextSize(h * 0.34f); p.setTextAlign(Paint.Align.CENTER);
+                p.setTypeface(Typeface.DEFAULT_BOLD);
+                cv.drawText("W", cx, h * 0.66f, p);
+                p.setTextSize(h * 0.11f);
+                cv.drawText("WALIBRA", cx, h * 0.80f, p);
+                Path play = new Path();
+                play.moveTo(cx - 16, h * 0.845f); play.lineTo(cx - 16, h * 0.915f);
+                play.lineTo(cx + 22, h * 0.88f); play.close();
+                p.setColor(0xFF38BDF8); cv.drawPath(play, p);
+            }
+        };
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(380, 380);
+        lp.gravity = Gravity.CENTER_HORIZONTAL; lp.setMargins(8, 8, 8, 8);
+        v.setLayoutParams(lp);
+        return v;
+    }
+    // ---------- sender panel: 7.0 simplified ----------
+    // أزرار أقل في كل شاشة: خطوات ١-٣، أساسي ظاهر، وكل ما عداه خلف
+    // زر «متقدم» واحد قابل للطي/الفتح في آخر القسم. لا حذف لأي ميزة.
     void buildPanel() {
         panel.removeAllViews();
-        panel.addView(head(role == Role.SINGLE ? "وضع الجهاز الواحد" : "لوحة المرسل"));
-        if (role == Role.SENDER) { panel.addView(qrView()); panel.addView(label("امسح QR بالمستقبل — يحمل العنوان والرمز وملح التشفير. الاتصال مشفّر AES-GCM.",14)); }
-        if (role == Role.SENDER) panel.addView(label("الاتصال في ٣ خطوات:\n١ صِل الجهازين بنقطة اتصال واحدة أو الواي فاي نفسه (دون نت).\n٢ على المستقبل: سيجد هذا الجهاز وحده تلقائيًا، ثم أدخل الرمز: " + pairingCode + "\n٣ وافق هنا عند ظهور رقم التحقق.\nعنوان هذا الجهاز (احتياط يدوي فقط): " + localIp(), 16));
-        if (role == Role.SENDER) {
-            LinearLayout rw = row();
-            rw.addView(btn("Wi-Fi Direct: إنشاء مجموعة", v -> wifiDirectSender()));
-            rw.addView(btn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
-            panel.addView(rw);
-            panel.addView(label("بديل دون نقطة اتصال: أنشئ مجموعة Wi-Fi Direct هنا، وعلى المستقبل اضغط «Wi-Fi Direct: ابحث عن المرسل» واختر هذا الجهاز، ثم أدخل الرمز كالمعتاد.", 13));
+        loadButtonPrefs();
+        if (textInput == null) textInput = input("نص المنطقة المختارة (عربي متصل)", "");
+        if (pyInput == null) { pyInput = input("كود Python", "for i in range(1, 6):\n    print(i, i*i)"); pyInput.setMinLines(4); }
+        if (quizQ == null) quizQ = input("سؤال جديد", "");
+        if (quizOpts == null) quizOpts = input("الخيارات مفصولة بـ | والأول هو الصحيح", "");
+        if (assistInput == null) assistInput = input("تعليق مشاهد أو رد ملصوق من مساعد", "");
+        panel.setBackgroundColor(UiSimplify.BG);
+        panel.addView(head(role == Role.SINGLE ? "جهاز واحد" : "لوحة المرسل"));
+        panel.addView(label(UiSimplify.stepsFor(controlSection), 16));
+        // الأقسام التسعة، كل قسم لحاله، بتسميات قصيرة.
+        List<String> keys = Arrays.asList(UiSimplify.SECTION_KEYS);
+        for (List<String> rowKeys : UiSimplify.chunk(keys, 5)) {
+            LinearLayout tr = row();
+            for (String key : rowKeys) {
+                boolean selTab = controlSection.equals(key);
+                Button tab = btn((selTab ? "● " : "") + UiSimplify.sectionLabel(key),
+                        v -> { controlSection = key; buildPanel(); });
+                if (selTab) {
+                    tab.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+                    tab.setTextColor(Color.WHITE);
+                }
+                tr.addView(tab);
+            }
+            panel.addView(tr);
         }
-        LinearLayout r1 = row();
-        r1.addView(btn("عرض الآن", v -> pushScene()));
-        r1.addView(btn("استراحة آمنة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
-        r1.addView(btn("إخفاء فوري", v -> { putScene("emergency", !scene.optBoolean("emergency")); pushScene(); }));
-        panel.addView(r1);
+        // الأساسي المشترك فقط: أرسل، جهّز، تراجع.
+        LinearLayout rcommon = row();
+        rcommon.addView(btn("عرض الآن", v -> pushScene()));
+        rcommon.addView(btn("تجهيز مثل المستقبل", v -> setPrepareMode(true)));
+        rcommon.addView(btn("تراجع", v -> undoScene()));
+        panel.addView(rcommon);
+        LinearLayout rshort = row();
+        rshort.addView(btn("عبارات", v -> showPhrases()));
+        rshort.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
+        rshort.addView(btn("سجل أخير", v -> showMsgLog()));
+        panel.addView(rshort);
+        buildBottomNav();
 
-        panel.addView(head("القوالب الجاهزة"));
-        LinearLayout rt = row();
-        rt.addView(btn("فقرة أسئلة", v -> applyTemplate("quiz")));
-        rt.addView(btn("خواطر وحكم", v -> applyTemplate("thoughts")));
-        rt.addView(btn("شريط أخبار", v -> applyTemplate("news")));
-        panel.addView(rt);
-        LinearLayout rt2 = row();
-        rt2.addView(btn("عدّاد ونتائج", v -> applyTemplate("counter")));
-        rt2.addView(btn("عرض صور", v -> applyTemplate("photos")));
-        rt2.addView(btn("شاشة استراحة", v -> applyTemplate("break")));
-        panel.addView(rt2);
-
-        panel.addView(head("المناطق الحرة — مسرح 1080×1920"));
-        LinearLayout ra = row();
-        ra.addView(btn("+ نص", v -> addRegion("text")));
-        ra.addView(btn("+ شكل", v -> addRegion("shape")));
-        ra.addView(btn("+ شخصية", v -> addRegion("character")));
-        ra.addView(btn("+ رسم", v -> addRegion("draw"))); ra.addView(btn("+ فيديو حر", v -> addRegion("video"))); ra.addView(btn("+ ساعة", v -> addRegion("clock")));
-        panel.addView(ra);
-        LinearLayout ra2 = row();
-        ra2.addView(btn("السابقة", v -> { selected--; syncPanel(); }));
-        ra2.addView(btn("التالية", v -> { selected++; syncPanel(); }));
-        ra2.addView(btn("إظهار/إخفاء", v -> { JSONObject s = sel(); if (s != null) try { s.put("visible", !s.optBoolean("visible", true)); } catch (Exception e) {} refresh(); }));
-        ra2.addView(btn("حذف", v -> deleteRegion()));
-        panel.addView(ra2);
-        LinearLayout ra3 = row();
-        ra3.addView(btn("طبقة أعلى", v -> bumpZ(1)));
-        ra3.addView(btn("طبقة أسفل", v -> bumpZ(-1)));
-        ra3.addView(btn("صورة للمنطقة", v -> pickFile(1)));
-        ra3.addView(btn("لون/خلفية", v -> cycleColors()));
-        panel.addView(ra3);
-        textInput = input("نص المنطقة المختارة (عربي متصل)", "");
-        panel.addView(textInput);
-        LinearLayout ra4 = row();
-        ra4.addView(btn("تطبيق النص", v -> { JSONObject s = sel(); if (s != null) try { s.put("text", textInput.getText().toString()); } catch (Exception e) {} refresh(); }));
-        ra4.addView(btn("الخط التالي من 39", v -> cycleFont())); ra4.addView(btn("اختر خطًا", v -> showFonts()));
-        ra4.addView(btn("رسم باللمس", v -> { drawMode = !drawMode; toast(drawMode ? "ارسم على المعاينة بعد إخفاء التحكم" : "توقف الرسم"); }));
-        panel.addView(ra4);
-        seekX = seek(panel, "الموضع الأفقي", STAGE_W, v -> setSel("x", v));
-        seekY = seek(panel, "الموضع العمودي", STAGE_H, v -> setSel("y", v));
-        seekW = seek(panel, "العرض", STAGE_W, v -> setSel("w", Math.max(40, v)));
-        seekH = seek(panel, "الارتفاع", STAGE_H, v -> setSel("h", Math.max(40, v)));
-        seekSize = seek(panel, "حجم الخط", 220, v -> setSel("size", Math.max(14, v)));
-        panel.addView(label("الخط الزمني للمنطقة (ثوانٍ): ظهور، اختفاء (0=دائم)، تكرار كل (0=بلا)", 14));
-        LinearLayout rtl = row();
-        EditText tStart = input("ظهور", "0"), tEnd = input("اختفاء", "0"), tRep = input("تكرار", "0");
-        tStart.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        tEnd.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        tRep.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        rtl.addView(tStart); rtl.addView(tEnd); rtl.addView(tRep);
-        rtl.addView(btn("جدولة", v -> {
-            JSONObject s = sel(); if (s == null) return;
-            try { s.put("start", num(tStart)); s.put("end", num(tEnd)); s.put("repeat", num(tRep)); } catch (Exception e) {}
-            sceneStartMs = System.currentTimeMillis(); refresh(); toast("جُدولت المنطقة");
-        }));
-        panel.addView(rtl);
-
-        panel.addView(head("الفيديو — مشاركة وتحكم كامل"));
-        LinearLayout rv = row();
-        rv.addView(btn("اختيار فيديو وإرساله", v -> pickFile(2)));
-        rv.addView(btn("تشغيل/إيقاف", v -> videoCmd("toggle")));
-        rv.addView(btn("إعادة", v -> videoCmd("restart")));
-        panel.addView(rv);
-        LinearLayout rv2 = row();
-        rv2.addView(btn("+10 ثوانٍ", v -> videoCmd("fwd")));
-        rv2.addView(btn("-10 ثوانٍ", v -> videoCmd("back")));
-        rv2.addView(btn("سرعة", v -> videoCmd("speed")));
-        rv2.addView(btn("كتم/تكرار", v -> videoCmd("muteLoop")));
-        panel.addView(rv2);
-        LinearLayout rv3 = row();
-        rv3.addView(btn("إعادة إرسال الفيديو (يستأنف)", v -> retryConnect()));
-        rv3.addView(btn("ضغط الفيديو قبل الإرسال", v -> compressVideoUi()));
-        rv3.addView(btn("إيقاف الإرسال", v -> { cancelSend = true; toast("سيتوقف الإرسال، وما وصل يبقى للاستئناف"); }));
-        panel.addView(rv3);
-        panel.addView(label("الفيديو الكبير لا يعلّق: يُرسل بأجزاء صغيرة مع تأكيد وصول، وشريط تقدم، واستئناف من حيث توقف عند أي قطع، ولا يظهر على المستقبل قبل تجهيزه كاملًا.", 13));
-
-        panel.addView(head("فقرة الأسئلة"));
-        quizQ = input("سؤال جديد", ""); panel.addView(quizQ);
-        quizOpts = input("الخيارات مفصولة بـ | والأول هو الصحيح", ""); panel.addView(quizOpts);
-        LinearLayout rq = row();
-        rq.addView(btn("أضف سؤالًا", v -> addQuestion()));
-        rq.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
-        rq.addView(btn("ابدأ العدّاد", v -> quizCmd("timer")));
-        panel.addView(rq);
-        LinearLayout rq2 = row();
-        rq2.addView(btn("أظهر التلميح", v -> quizCmd("hint")));
-        rq2.addView(btn("اكشف الإجابة", v -> quizCmd("reveal")));
-        rq2.addView(btn("نقاط فريق ١", v -> quizCmd("p1")));
-        rq2.addView(btn("نقاط فريق ٢", v -> quizCmd("p2")));
-        panel.addView(rq2);
-
-        panel.addView(head("الصوت دون ميكروفون"));
-        LinearLayout rs = row();
-        rs.addView(btn("انطق النص", v -> speak(textInput.getText().toString())));
-        rs.addView(btn("مؤثر صوتي", v -> tone()));
-        rs.addView(btn("موسيقى من الجهاز", v -> pickFile(3)));
-        panel.addView(rs);
-        LinearLayout rs2 = row();
-        rs2.addView(btn("مسار الصوت: " + soundPath, v -> cycleSoundPath((Button) v)));
-        rs2.addView(btn("افحص صوت بثك", v -> soundCheck()));
-        panel.addView(rs2);
-
-        panel.addView(head("الشخصية والمساعد وPython"));
-        LinearLayout rc = row();
-        rc.addView(btn("تعبير: سعيد/حزين/متحمس", v -> cycleExpr()));
-        rc.addView(btn("شخصية تنفذ نصًا", v -> characterCmd()));
-        panel.addView(rc);
-        assistInput = input("تعليق مشاهد أو رد ملصوق من مساعد", ""); panel.addView(assistInput);
-        LinearLayout ras = row();
-        ras.addView(btn("اقترح ردًا", v -> assistSuggest()));
-        ras.addView(btn("موافق، اعرضه", v -> assistApprove()));
-        ras.addView(btn("تجاهله", v -> { if (!assistQueue.isEmpty()) assistQueue.remove(0); toast("تُجاهل الاقتراح"); }));
-        panel.addView(ras);
-        pyInput = input("كود Python", "for i in range(1, 6):\n    print(i, i*i)");
-        pyInput.setMinLines(4); panel.addView(pyInput);
-        LinearLayout rp = row();
-        rp.addView(btn("شغّل Python واعرض النتيجة", v -> runPython()));
-        rp.addView(btn("اعرض الكود", v -> setCodeRegion(pyInput.getText().toString())));
-        panel.addView(rp);
-
-        panel.addView(head("كل الأفكار — عبارات واستطلاع وعجلة ونتائج"));
-        LinearLayout rx1=row();
-        rx1.addView(btn("عبارة جاهزة",v->{String t=phrases.get((int)(System.currentTimeMillis()/1000)%phrases.size()); JSONObject s2=sel(); if(s2!=null)try{s2.put("text",t.replace("{الاسم}","صديقي").replace("{اليوم}",new java.text.SimpleDateFormat("EEEE",new Locale("ar")).format(new Date())));}catch(Exception e){} msgLog.add(t); refresh(); pushScene();}));
-        rx1.addView(btn("استطلاع",v->{try{JSONObject r=region("poll",60,500,960,700,"استطلاع: نعم 0 — لا 0",72); r.put("bg",0xFF1E3A5F); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
-        rx1.addView(btn("عجلة الحظ",v->{String[] n=textInput.getText().toString().split("[,،]"); String win=n.length>0?n[new SecureRandom().nextInt(n.length)].trim():"اكتب أسماء مفصولة بفاصلة"; try{JSONObject r=region("wheel",190,600,700,700,"🎉 "+win,72); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
-        panel.addView(rx1);
-        LinearLayout rx2=row();
-        rx2.addView(btn("مناطق آمنة",v->{safeZones=!safeZones; refresh();}));
-        rx2.addView(btn("تراجع",v->{if(!undoStack.isEmpty()){undoing=true; redoStack.add(scene.toString()); try{scene=sanitizeScene(new JSONObject(undoStack.remove(undoStack.size()-1)));}catch(Exception e){} undoing=false; lastSnapshot=scene.toString(); refresh(); pushScene();}}));
-        rx2.addView(btn("حفظ نسخة للتراجع",v->{undoStack.add(scene.toString()); toast("حُفظت نسخة");}));
-        rx2.addView(btn("قلوب/تصفيق",v->{try{scene.put("effect","❤️ 👏 ⭐"); scene.put("effectAt",System.currentTimeMillis());}catch(Exception e){} refresh(); pushScene();}));
-        panel.addView(rx2);
-        LinearLayout rx3=row();
-        rx3.addView(btn("شريط داعمين",v->{try{JSONObject r=region("ticker",0,1680,1080,170,"شكرًا للداعمين: "+textInput.getText(),56); r.put("bg",0xFF7C3AED); regions().put(r);}catch(Exception e){} refresh(); pushScene();}));
-        rx3.addView(btn("خلفية متحركة/لون",v->{int[] bgs={NAVY,0xFF111827,0xFF14532D,0xFF7C2D12,0xFF581C87}; try{scene.put("bg",bgs[(int)(System.currentTimeMillis()/1000)%bgs.length]);}catch(Exception e){} refresh(); pushScene();}));
-        rx3.addView(btn("شكل هندسي",v->{addRegion("shape"); JSONObject s2=sel(); String[] sh={"round","circle"}; try{s2.put("shape",sh[(int)(System.currentTimeMillis()/1000)%2]);}catch(Exception e){} refresh();}));
-        rx3.addView(btn("سبورة",v->{try{scene.put("bg",0xFF14532D); JSONObject r=region("draw",40,200,1000,1400,"",60); regions().put(r); selected=regions().length()-1; drawMode=true;}catch(Exception e){} refresh(); pushScene();}));
-        panel.addView(rx3);
-        buildExtraPanel();
-        panel.addView(head("الأداء والفحص والمشهد"));
-        LinearLayout rpf = row();
-        rpf.addView(btn("الأداء: " + perfMode, v -> cyclePerf((Button) v)));
-        rpf.addView(btn("فحص قبل البث", v -> preflight()));
-        rpf.addView(btn("بطارية وحرارة", v -> batteryInfo()));
-        panel.addView(rpf);
-        LinearLayout rex = row();
-        rex.addView(btn("تصدير المشهد", v -> exportScene()));
-        rex.addView(btn("استيراد مشهد", v -> importScene()));
-        rex.addView(btn("استيراد خط", v -> pickFile(4)));
-        panel.addView(rex);
-        panel.addView(label("الخطوط الـ39 مضمّنة مع رخصها في assets/licenses، والمعاينة مطابقة على الجهازين. لا إعلانات في المسرح أبدًا.", 13));
+        beginAdvanced(controlSection);
+        if (controlSection.equals("prepare")) {
+            if (role == Role.SENDER) {
+                panel.addView(qrView());
+                panel.addView(label("١ صِل الجهازين بشبكة واحدة  ٢ امسح QR أو أدخل الرمز: "
+                        + pairingCode + "  ٣ وافق هنا عند ظهور رقم التحقق.\n"
+                        + "الاتصال مشفّر AES-GCM. العنوان اليدوي احتياط: " + localIp(), 15));
+            }
+            LinearLayout r1 = row();
+            r1.addView(btn("عرض الآن", v -> pushScene()));
+            r1.addView(btn("استراحة آمنة", v -> { putScene("break", !scene.optBoolean("break")); pushScene(); }));
+            r1.addView(btn("إخفاء فوري", v -> { putScene("emergency", !scene.optBoolean("emergency")); pushScene(); }));
+            panel.addView(r1);
+            panel.addView(head("قوالب جاهزة"));
+            LinearLayout rt = row();
+            rt.addView(btn("فقرة أسئلة", v -> applyTemplate("quiz")));
+            rt.addView(btn("خواطر وحكم", v -> applyTemplate("thoughts")));
+            rt.addView(btn("شريط أخبار", v -> applyTemplate("news")));
+            panel.addView(rt);
+            panel.addView(head("أضف عنصرًا"));
+            LinearLayout ra = row();
+            ra.addView(btn("+ نص", v -> addRegion("text")));
+            ra.addView(btn("+ شكل", v -> addRegion("shape")));
+            ra.addView(btn("+ شخصية", v -> addRegion("character")));
+            panel.addView(ra);
+            panel.addView(textInput);
+            LinearLayout ra4 = row();
+            ra4.addView(btn("تطبيق النص", v -> { JSONObject s = sel(); if (s != null) try { s.put("text", textInput.getText().toString()); } catch (Exception e) {} refresh(); }));
+            ra4.addView(btn("اختر خطًا", v -> showFonts()));
+            panel.addView(ra4);
+            advancedPart(() -> {
+                if (role == Role.SENDER) {
+                    LinearLayout rw = row();
+                    rw.addView(btn("Wi-Fi Direct: إنشاء مجموعة", v -> wifiDirectSender()));
+                    rw.addView(btn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
+                    panel.addView(rw);
+                    panel.addView(label("بديل دون نقطة اتصال: أنشئ مجموعة Wi-Fi Direct هنا، وعلى المستقبل اختر هذا الجهاز ثم أدخل الرمز كالمعتاد.", 13));
+                }
+                LinearLayout rt2 = row();
+                rt2.addView(btn("عدّاد ونتائج", v -> applyTemplate("counter")));
+                rt2.addView(btn("عرض صور", v -> applyTemplate("photos")));
+                rt2.addView(btn("شاشة استراحة", v -> applyTemplate("break")));
+                panel.addView(rt2);
+                LinearLayout ra2 = row();
+                ra2.addView(btn("+ رسم", v -> addRegion("draw")));
+                ra2.addView(btn("+ فيديو حر", v -> addRegion("video")));
+                ra2.addView(btn("+ ساعة", v -> addRegion("clock")));
+                panel.addView(ra2);
+                panel.addView(head("المنطقة المحددة — مسرح 1080×1920"));
+                LinearLayout rn = row();
+                rn.addView(btn("السابقة", v -> { selected--; syncPanel(); }));
+                rn.addView(btn("التالية", v -> { selected++; syncPanel(); }));
+                rn.addView(btn("إظهار/إخفاء", v -> { JSONObject s = sel(); if (s != null) try { s.put("visible", !s.optBoolean("visible", true)); } catch (Exception e) {} refresh(); }));
+                rn.addView(btn("حذف", v -> deleteRegion()));
+                panel.addView(rn);
+                LinearLayout ra3 = row();
+                ra3.addView(btn("طبقة أعلى", v -> bumpZ(1)));
+                ra3.addView(btn("طبقة أسفل", v -> bumpZ(-1)));
+                ra3.addView(btn("صورة للمنطقة", v -> pickFile(1)));
+                ra3.addView(btn("لون/خلفية", v -> cycleColors()));
+                panel.addView(ra3);
+                LinearLayout rf = row();
+                rf.addView(btn("الخط التالي من 39", v -> cycleFont()));
+                rf.addView(btn("رسم باللمس", v -> { drawMode = !drawMode; toast(drawMode ? "ارسم على المعاينة بعد إخفاء التحكم" : "توقف الرسم"); }));
+                panel.addView(rf);
+                seekX = seek(panel, "الموضع الأفقي", STAGE_W, v -> setSel("x", v));
+                seekY = seek(panel, "الموضع العمودي", STAGE_H, v -> setSel("y", v));
+                seekW = seek(panel, "العرض", STAGE_W, v -> setSel("w", Math.max(40, v)));
+                seekH = seek(panel, "الارتفاع", STAGE_H, v -> setSel("h", Math.max(40, v)));
+                seekSize = seek(panel, "حجم الخط", 220, v -> setSel("size", Math.max(14, v)));
+                LinearLayout rbg = row();
+                rbg.addView(btn("خلفية متدرجة", v -> {
+                    String next = UiSimplify.nextInCycle(new String[]{"none", "navy", "green", "sunset", "purple"},
+                            scene.optString("bgGradient", "none"));
+                    try { scene.put("bgGradient", next); } catch (Exception e) {}
+                    toast("تدرج الخلفية: " + next); refresh(); pushScene();
+                }));
+                rbg.addView(btn("تعتيم الخلفية", v -> {
+                    int[] vals = {0, 64, 128, 190};
+                    int cur = scene.optInt("bgDim", 0), next = 0;
+                    for (int i = 0; i < vals.length; i++) if (vals[i] == cur) next = vals[(i + 1) % vals.length];
+                    try { scene.put("bgDim", next); } catch (Exception e) {}
+                    toast("تعتيم الخلفية: " + next); refresh(); pushScene();
+                }));
+                rbg.addView(btn("توزيع العناصر", v -> distributeRegions()));
+                rbg.addView(btn("علامة WALIBRA", v -> toggleLayer("watermark", "العلامة المائية")));
+                panel.addView(rbg);
+                LinearLayout rlay = row();
+                rlay.addView(btn("طبقة الخلفية", v -> toggleLayer("hideBg", "الخلفية")));
+                rlay.addView(btn("طبقة النص", v -> toggleLayer("hideText", "النص")));
+                rlay.addView(btn("طبقة الصورة", v -> toggleLayer("hideImage", "الصورة")));
+                rlay.addView(btn("طبقة الكود", v -> toggleLayer("hideCode", "الكود")));
+                panel.addView(rlay);
+                panel.addView(label("الخط الزمني للمنطقة (ثوانٍ): ظهور، اختفاء (0=دائم)، تكرار كل (0=بلا)", 14));
+                LinearLayout rtl = row();
+                EditText tStart = input("ظهور", "0"), tEnd = input("اختفاء", "0"), tRep = input("تكرار", "0");
+                tStart.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                tEnd.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                tRep.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                rtl.addView(tStart); rtl.addView(tEnd); rtl.addView(tRep);
+                rtl.addView(btn("جدولة", v -> {
+                    JSONObject s = sel(); if (s == null) return;
+                    try { s.put("start", num(tStart)); s.put("end", num(tEnd)); s.put("repeat", num(tRep)); } catch (Exception e) {}
+                    sceneStartMs = System.currentTimeMillis(); refresh(); toast("جُدولت المنطقة");
+                }));
+                panel.addView(rtl);
+            });
+        }
+        if (controlSection.equals("text")) buildTextSection();
+        if (controlSection.equals("image")) buildImageSection();
+        if (controlSection.equals("buttons")) buildButtonsSection();
+        if (controlSection.equals("video")) {
+            panel.addView(head("الفيديو"));
+            LinearLayout rv = row();
+            rv.addView(btn("اختيار فيديو وإرساله", v -> pickFile(2)));
+            rv.addView(btn("تشغيل/إيقاف", v -> videoCmd("toggle")));
+            rv.addView(btn("إعادة", v -> videoCmd("restart")));
+            panel.addView(rv);
+            panel.addView(label("فيديو حتى 120MB: أجزاء مع تأكيد وصول وشريط تقدم واستئناف، ولا يظهر قبل تجهيزه كاملًا.", 13));
+            advancedPart(() -> {
+                LinearLayout rv2 = row();
+                rv2.addView(btn("+10 ثوانٍ", v -> videoCmd("fwd")));
+                rv2.addView(btn("-10 ثوانٍ", v -> videoCmd("back")));
+                rv2.addView(btn("سرعة", v -> videoCmd("speed")));
+                rv2.addView(btn("كتم/تكرار", v -> videoCmd("muteLoop")));
+                panel.addView(rv2);
+                LinearLayout rv3 = row();
+                rv3.addView(btn("إعادة إرسال الفيديو (يستأنف)", v -> retryConnect()));
+                rv3.addView(btn("ضغط الفيديو قبل الإرسال", v -> compressVideoUi()));
+                rv3.addView(btn("إيقاف الإرسال", v -> { cancelSend = true; toast("سيتوقف الإرسال، وما وصل يبقى للاستئناف"); }));
+                panel.addView(rv3);
+            });
+        }
+        if (controlSection.equals("quiz")) {
+            panel.addView(head("الأسئلة"));
+            panel.addView(quizQ); panel.addView(quizOpts);
+            LinearLayout rq = row();
+            rq.addView(btn("أضف سؤالًا", v -> addQuestion()));
+            rq.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
+            rq.addView(btn("ابدأ العدّاد", v -> quizCmd("timer")));
+            panel.addView(rq);
+            LinearLayout rq2 = row();
+            rq2.addView(btn("أظهر التلميح", v -> quizCmd("hint")));
+            rq2.addView(btn("اكشف الإجابة", v -> quizCmd("reveal")));
+            panel.addView(rq2);
+            advancedPart(() -> {
+                LinearLayout rp = row();
+                rp.addView(btn("نقاط فريق ١", v -> quizCmd("p1")));
+                rp.addView(btn("نقاط فريق ٢", v -> quizCmd("p2")));
+                panel.addView(rp);
+            });
+        }
+        if (controlSection.equals("audio")) {
+            panel.addView(head("الصوت"));
+            LinearLayout rs = row();
+            rs.addView(btn("انطق النص", v -> speak(textInput.getText().toString())));
+            rs.addView(btn("مؤثر صوتي", v -> tone()));
+            rs.addView(btn("موسيقى من الجهاز", v -> pickFile(3)));
+            panel.addView(rs);
+            panel.addView(bigBtn("افحص صوت بثك", v -> soundCheck()));
+            advancedPart(() -> {
+                LinearLayout rs2 = row();
+                rs2.addView(btn("مسار الصوت: " + soundPath, v -> cycleSoundPath((Button) v)));
+                rs2.addView(btn("مستوى الصوت", v -> {
+                    float[] vols = {1f, 0.7f, 0.4f, 0.15f, 0f};
+                    float cur = musicVolume, next = vols[0];
+                    for (int i = 0; i < vols.length; i++) if (Math.abs(vols[i] - cur) < 0.01f) next = vols[(i + 1) % vols.length];
+                    musicVolume = next;
+                    try { if (music != null) music.setVolume(next, next); } catch (Exception e) {}
+                    toast("مستوى الصوت: " + Math.round(next * 100) + "%");
+                }));
+                rs2.addView(btn("كتم/إلغاء كتم", v -> {
+                    musicVolume = musicVolume == 0f ? 1f : 0f;
+                    try { if (music != null) music.setVolume(musicVolume, musicVolume); } catch (Exception e) {}
+                    toast(musicVolume == 0f ? "كُتم الصوت" : "أُلغي الكتم");
+                }));
+                panel.addView(rs2);
+            });
+        }
+        if (controlSection.equals("code")) {
+            buildCodeEditor();
+            LinearLayout rp = row();
+            rp.addView(btn("شغّل Python واعرض النتيجة", v -> runPython()));
+            rp.addView(btn("اعرض الكود", v -> setCodeRegion(pyInput.getText().toString())));
+            panel.addView(rp);
+            advancedPart(() -> {
+                panel.addView(head("الشخصية والمساعد"));
+                LinearLayout rc = row();
+                rc.addView(btn("تعبير: سعيد/حزين/متحمس", v -> cycleExpr()));
+                rc.addView(btn("شخصية تنفذ نصًا", v -> characterCmd()));
+                panel.addView(rc);
+                panel.addView(assistInput);
+                LinearLayout ras = row();
+                ras.addView(btn("اقترح ردًا", v -> assistSuggest()));
+                ras.addView(btn("موافق، اعرضه", v -> assistApprove()));
+                ras.addView(btn("تجاهله", v -> { if (!assistQueue.isEmpty()) assistQueue.remove(0); toast("تُجاهل الاقتراح"); }));
+                panel.addView(ras);
+            });
+        }
+        if (controlSection.equals("more")) {
+            panel.addView(head("المزيد"));
+            LinearLayout rx1 = row();
+            rx1.addView(btn("عبارة جاهزة", v -> { String t = phrases.get((int)(System.currentTimeMillis()/1000) % phrases.size()); JSONObject s2 = sel(); if (s2 != null) try { s2.put("text", t.replace("{الاسم}", "صديقي").replace("{اليوم}", new java.text.SimpleDateFormat("EEEE", new Locale("ar")).format(new Date()))); } catch (Exception e) {} msgLog.add(t); refresh(); pushScene(); }));
+            rx1.addView(btn("استطلاع", v -> { try { JSONObject r = region("poll", 60, 500, 960, 700, "استطلاع: نعم 0 — لا 0", 72); r.put("bg", 0xFF1E3A5F); regions().put(r); } catch (Exception e) {} refresh(); pushScene(); }));
+            rx1.addView(btn("عجلة الحظ", v -> { String[] n = textInput.getText().toString().split("[,،]"); String win = n.length > 0 ? n[new SecureRandom().nextInt(n.length)].trim() : "اكتب أسماء مفصولة بفاصلة"; try { JSONObject r = region("wheel", 190, 600, 700, 700, "🎉 " + win, 72); regions().put(r); } catch (Exception e) {} refresh(); pushScene(); }));
+            panel.addView(rx1);
+            LinearLayout rx0 = row();
+            rx0.addView(btn("قلوب/تصفيق", v -> { try { scene.put("effect", "❤️ 👏 ⭐"); scene.put("effectAt", System.currentTimeMillis()); } catch (Exception e) {} refresh(); pushScene(); }));
+            rx0.addView(btn("شريط داعمين", v -> { try { JSONObject r = region("ticker", 0, 1680, 1080, 170, "شكرًا للداعمين: " + textInput.getText(), 56); r.put("bg", 0xFF7C3AED); regions().put(r); } catch (Exception e) {} refresh(); pushScene(); }));
+            rx0.addView(btn("خلفية متحركة/لون", v -> { int[] bgs = {NAVY, 0xFF111827, 0xFF14532D, 0xFF7C2D12, 0xFF581C87}; try { scene.put("bg", bgs[(int)(System.currentTimeMillis()/1000) % bgs.length]); } catch (Exception e) {} refresh(); pushScene(); }));
+            panel.addView(rx0);
+            advancedPart(() -> {
+                LinearLayout rx2 = row();
+                rx2.addView(btn("مناطق آمنة", v -> { safeZones = !safeZones; refresh(); }));
+                rx2.addView(btn("حفظ نسخة للتراجع", v -> { undoStack.add(scene.toString()); toast("حُفظت نسخة"); }));
+                panel.addView(rx2);
+                LinearLayout rx3 = row();
+                rx3.addView(btn("شكل هندسي", v -> { addRegion("shape"); JSONObject s2 = sel(); String[] sh = {"round", "circle"}; try { s2.put("shape", sh[(int)(System.currentTimeMillis()/1000) % 2]); } catch (Exception e) {} refresh(); }));
+                rx3.addView(btn("سبورة", v -> { try { scene.put("bg", 0xFF14532D); JSONObject r = region("draw", 40, 200, 1000, 1400, "", 60); regions().put(r); selected = regions().length() - 1; drawMode = true; } catch (Exception e) {} refresh(); pushScene(); }));
+                panel.addView(rx3);
+                LinearLayout rtk = row();
+                rtk.addView(btn("اتجاه الشريط", v -> {
+                    try { scene.put("tickerLtr", !scene.optBoolean("tickerLtr")); } catch (Exception e) {}
+                    toast(scene.optBoolean("tickerLtr") ? "الشريط: يسار إلى يمين" : "الشريط: يمين إلى يسار");
+                    refresh(); pushScene();
+                }));
+                rtk.addView(btn("سرعة الشريط", v -> {
+                    int[] vals = {1, 2, 3, 5};
+                    int cur = scene.optInt("tickerSpeed", 2), next = vals[0];
+                    for (int i = 0; i < vals.length; i++) if (vals[i] == cur) next = vals[(i + 1) % vals.length];
+                    try { scene.put("tickerSpeed", next); } catch (Exception e) {}
+                    toast("سرعة الشريط: " + next); refresh(); pushScene();
+                }));
+                rtk.addView(btn("مدة العرض", v -> {
+                    JSONObject selR = sel(); if (selR == null) { toast("اختر عنصرًا أولًا"); return; }
+                    String next = UiSimplify.nextInCycle(new String[]{"always", "30s", "60s"},
+                            selR.optString("duration", "always"));
+                    try { selR.put("duration", next);
+                        selR.put("end", next.equals("always") ? 0 : next.equals("30s") ? 30 : 60);
+                    } catch (Exception e) {}
+                    sceneStartMs = System.currentTimeMillis();
+                    toast("مدة العرض: " + next); refresh(); pushScene();
+                }));
+                panel.addView(rtk);
+                buildExtraPanel();
+                panel.addView(head("الأداء والفحص والمشهد"));
+                LinearLayout rpf = row();
+                rpf.addView(btn("الأداء: " + perfMode, v -> cyclePerf((Button) v)));
+                rpf.addView(btn("فحص قبل البث", v -> preflight()));
+                rpf.addView(btn("بطارية وحرارة", v -> batteryInfo()));
+                panel.addView(rpf);
+                LinearLayout rex = row();
+                rex.addView(btn("تصدير المشهد", v -> exportScene()));
+                rex.addView(btn("استيراد مشهد", v -> importScene()));
+                rex.addView(btn("استيراد خط", v -> pickFile(4)));
+                panel.addView(rex);
+                panel.addView(label("الخطوط الـ39 مضمّنة مع رخصها في assets/licenses، والمعاينة مطابقة على الجهازين. لا إعلانات في المسرح أبدًا.", 13));
+            });
+        }
+        endAdvanced();
         syncPanel();
+    }
+    /** المشترك المتقدم في كل قسم: بحث، قفل لمس، إزالة منفصلة، حذف، مشاهد. */
+    void buildCommonAdvanced() {
+        panel.addView(head("بحث وإزالة وحفظ"));
+        EditText btnSearch = input("بحث سريع في الأزرار…", "");
+        LinearLayout rsearch = row();
+        btnSearch.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 2));
+        rsearch.addView(btnSearch);
+        rsearch.addView(btn("ابحث", v -> searchButtons(btnSearch.getText().toString())));
+        panel.addView(rsearch);
+        LinearLayout rdel = row();
+        rdel.addView(btn(touchLock ? "فتح قفل اللمس" : "قفل اللمس",
+                v -> { touchLock = !touchLock; toast(touchLock ? "قُفل اللمس الخاطئ في التجهيز" : "فُتح اللمس"); buildPanel(); }));
+        rdel.addView(btn("كل العناصر المضافة — حذف أي عنصر", v -> showElementsDelete()));
+        rdel.addView(btn("حفظ المشهد", v -> saveSceneDialog()));
+        rdel.addView(btn("المشاهد المحفوظة", v -> showSavedScenes()));
+        panel.addView(rdel);
+        panel.addView(label("إزالة منفصلة — كل عنصر وحده:", 14));
+        String[][] removals = {{"إزالة النص", "text"}, {"إزالة الفيديو", "video"}, {"إزالة الصورة", "image"},
+                {"إزالة الصوت", "audio"}, {"إزالة الإيموجي", "emoji"}, {"إزالة الكل", "all"}};
+        for (List<String[]> chunk : UiSimplify.chunk(Arrays.asList(removals), 3)) {
+            LinearLayout rr = row();
+            for (String[] rem : chunk) {
+                String kind = rem[1];
+                rr.addView(btn(rem[0], v -> removeKind(kind)));
+            }
+            panel.addView(rr);
+        }
+    }
+    // ---------- 25 Dec: sections, prepare, removal, buttons, scenes ----------
+    void setPrepareMode(boolean on) {
+        prepareMode = on;
+        if (panelScroll != null) panelScroll.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (prepareBar != null) prepareBar.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (floatBtn != null) floatBtn.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (topBar != null) topBar.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (bottomNav != null) bottomNav.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (quickBar != null) quickBar.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (status != null) status.setVisibility(View.VISIBLE);
+        setStatus(on ? "تجهيز الشاشة: اسحب العناصر ثم أرسل" : "لوحة التحكم");
+        refresh();
+    }
+    void resizeSelected(int d) {
+        JSONObject s = sel(); if (s == null) return;
+        try { s.put("w", clamp(s.optInt("w")+d,40,STAGE_W)); s.put("h", clamp(s.optInt("h")+d,40,STAGE_H)); } catch(Exception e){}
+        refresh();
+    }
+    void undoScene() {
+        if (undoStack.isEmpty()) { toast("لا شيء للتراجع"); return; }
+        undoing = true; redoStack.add(scene.toString());
+        try { JSONObject u = sanitizeScene(new JSONObject(undoStack.remove(undoStack.size()-1))); if (u != null) scene = u; } catch(Exception e){}
+        undoing = false; lastSnapshot = scene.toString(); refresh(); pushScene();
+    }
+    boolean isEmojiRegion(JSONObject r) {
+        String t = r.optString("text").trim();
+        return r.optString("type").equals("sticker") || r.optString("type").equals("emoji")
+            || (!t.isEmpty() && t.codePointCount(0,t.length()) <= 4 && t.codePoints().anyMatch(c -> c >= 0x1F000 || (c>=0x2600 && c<=0x27BF)));
+    }
+    void removeKind(String kind) {
+        try {
+            if (kind.equals("audio") || kind.equals("all")) {
+                stopMusic(false); if (ambient != null) { try{ambient.stop();}catch(Exception e){} }
+                if (tts != null) tts.stop(); sendJson(msg("sound",""));
+                scene.put("speakText","");
+            }
+            if (kind.equals("video") || kind.equals("all")) {
+                JSONObject v = scene.optJSONObject("video");
+                if (v != null) { v.put("name",""); v.put("playing",false); v.put("pos",0); }
+                if (videoView != null) { videoView.stopPlayback(); videoView.setVisibility(View.GONE); }
+                videoPrepared = false;
+            }
+            JSONArray keep = new JSONArray();
+            for (int i=0;i<regions().length();i++) {
+                JSONObject r = regions().optJSONObject(i); if (r==null) continue;
+                String type = r.optString("type");
+                boolean drop = kind.equals("all")
+                    || (kind.equals("text") && (type.equals("text")||type.equals("ticker")||type.equals("code")))
+                    || (kind.equals("video") && type.equals("video"))
+                    || (kind.equals("image") && (type.equals("image")||!r.optString("img").isEmpty()))
+                    || (kind.equals("emoji") && isEmojiRegion(r));
+                if (!drop) keep.put(r);
+                else if (kind.equals("image") && !type.equals("image")) { r.put("img",""); keep.put(r); }
+            }
+            scene.put("regions", keep);
+            if (kind.equals("all")) { scene.put("effect",""); scene.put("break",false); scene.put("emergency",false); }
+            selected = 0;
+        } catch(Exception e){}
+        refresh(); pushScene(); toast("أُزيل: " + kind);
+        if (panel != null && !prepareMode) buildPanel();
+    }
+    void showElementsDelete() {
+        JSONArray r = regions();
+        if (r.length()==0) { toast("لا عناصر مضافة"); return; }
+        String[] names = new String[r.length()];
+        for (int i=0;i<r.length();i++) {
+            JSONObject e=r.optJSONObject(i);
+            String t=e.optString("text").trim(); if (t.length()>28) t=t.substring(0,28)+"…";
+            names[i]=(i+1)+". "+e.optString("type")+(t.isEmpty()?"":" — "+t)+"  ✕ حذف";
+        }
+        new AlertDialog.Builder(this).setTitle("كل العناصر المضافة — اضغط لحذف أي عنصر")
+            .setItems(names,(d,w)->{ selected=w; deleteRegion(); showElementsDelete(); })
+            .setNegativeButton("إغلاق",null).show();
+    }
+    void buildTextSection() {
+        panel.addView(head("النص"));
+        panel.addView(textInput);
+        LinearLayout r = row();
+        r.addView(btn("تطبيق النص", v -> { JSONObject s = sel(); if (s != null) try { s.put("text", textInput.getText().toString()); } catch (Exception e) {} refresh(); pushScene(); }));
+        r.addView(btn("+ نص جديد", v -> { addRegion("text"); buildPanel(); }));
+        r.addView(btn("انطق النص", v -> speak(textInput.getText().toString())));
+        panel.addView(r);
+        LinearLayout r2 = row();
+        r2.addView(btn("اختر خطًا من 39", v -> showFonts()));
+        r2.addView(btn("لون/خلفية", v -> cycleColors()));
+        r2.addView(btn("عبارات جاهزة", v -> showPhrases()));
+        panel.addView(r2);
+        seekSize = seek(panel, "حجم الخط", 220, v -> setSel("size", Math.max(14, v)));
+        advancedPart(() -> {
+            LinearLayout r3 = row();
+            r3.addView(btn("الخط التالي", v -> cycleFont()));
+            r3.addView(btn("ملصقات وإيموجي", v -> showStickers()));
+            r3.addView(btn("حذف العنصر المحدد", v -> deleteRegion()));
+            panel.addView(r3);
+            LinearLayout r4 = row();
+            r4.addView(btn("نمط الخط", v -> cycleRegionField("style", UiSimplify.TEXT_STYLES, UiSimplify.TEXT_STYLE_LABELS, "نمط الخط")));
+            r4.addView(btn("حركة النص", v -> cycleRegionField("anim", UiSimplify.ANIM_MODES, UiSimplify.ANIM_LABELS, "حركة النص")));
+            r4.addView(btn("موضع النص", v -> cycleTextPosition()));
+            panel.addView(r4);
+            panel.addView(bigBtn("إزالة النص وحده", v -> removeKind("text")));
+            panel.addView(label("العربي يظهر قطعة واحدة متصلة بالتشكيل، ولا يُقص حرفًا حرفًا.", 13));
+        });
+    }
+    void buildImageSection() {
+        panel.addView(head("الصورة"));
+        LinearLayout r = row();
+        r.addView(btn("اختيار صورة", v -> pickFile(1)));
+        r.addView(btn("خلفيات جاهزة", v -> showBackgrounds()));
+        r.addView(btn("ملصقات وإيموجي", v -> showStickers()));
+        panel.addView(r);
+        panel.addView(label("لتحريك الصورة وتكبيرها: اضغط «جهّز» في الأعلى واسحبها أو اقرص بإصبعين.", 13));
+        advancedPart(() -> {
+            LinearLayout r2 = row();
+            r2.addView(btn("إزالة الصورة وحدها", v -> removeKind("image")));
+            r2.addView(btn("إزالة الإيموجي وحده", v -> removeKind("emoji")));
+            r2.addView(btn("إزالة خلفية الصورة", v -> processImage(true)));
+            panel.addView(r2);
+            LinearLayout r3 = row();
+            r3.addView(btn("حجم جاهز", v -> cyclePresetSize()));
+            r3.addView(btn("تدوير", v -> cycleRegionInt("rotation", new int[]{0, 15, 45, 90, 180}, "التدوير", "°")));
+            r3.addView(btn("شفافية", v -> cycleRegionInt("alpha", new int[]{255, 200, 150, 100}, "الشفافية", "")));
+            r3.addView(btn("ملاءمة", v -> cycleRegionField("fit", UiSimplify.FIT_MODES, UiSimplify.FIT_LABELS, "الملاءمة")));
+            panel.addView(r3);
+        });
+    }
+    void buildCodeEditor() {
+        panel.addView(head("كود Python"));
+        List<String> symbols = Arrays.asList("print()", "for ", "if ", "def ", "return ", "    ",
+                ":", "()", "[]", "{}", "=", "+");
+        for (List<String> chunk : UiSimplify.chunk(symbols, 6)) {
+            LinearLayout sym = row();
+            for (String symText : chunk) {
+                String insert = symText;
+                sym.addView(btn(symText.trim().isEmpty() ? "مسافة" : symText, v -> {
+                    int pos = Math.max(0, pyInput.getSelectionStart());
+                    pyInput.getText().insert(pos, insert);
+                    if (insert.endsWith("()")) pyInput.setSelection(pos + insert.length() - 1);
+                }));
+            }
+            panel.addView(sym);
+        }
+        panel.addView(pyInput);
+        LinearLayout r = row();
+        r.addView(btn("أمثلة جاهزة", v -> showExamples()));
+        panel.addView(r);
+        advancedPart(() -> {
+            LinearLayout r2 = row();
+            r2.addView(btn("خطوة خطوة", v -> pythonStep()));
+            r2.addView(btn("إيقاف الكود", v -> { if (pyToken != null) pyToken.stop(); if (pyStep != null) pyStep.stop(); toast("أُوقف الكود"); }));
+            panel.addView(r2);
+            LinearLayout r3 = row();
+            r3.addView(btn("مكتبات Python", v -> showPythonModules()));
+            r3.addView(btn("إكمال تلقائي", v -> {
+                String code = pyInput.getText().toString();
+                String[] words = {"print(", "for ", "while ", "if ", "elif ", "else:", "def ", "return ",
+                        "import ", "range(", "len(", "input(", "True", "False", "None"};
+                String tail = code.substring(Math.max(0, code.length() - 12));
+                for (String w : words) {
+                    int cut = Math.min(w.length() - 1, tail.length());
+                    for (int k = cut; k >= 2; k--)
+                        if (tail.endsWith(w.substring(0, k))) {
+                            pyInput.append(w.substring(k)); toast("أُكمل: " + w); return;
+                        }
+                }
+                toast("اكتب بداية كلمة ثم إكمال تلقائي");
+            }));
+            r3.addView(btn("ترقيم الأسطر", v -> {
+                String[] lines = pyInput.getText().toString().split("\n", -1);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < lines.length; i++) sb.append(i + 1).append(": ").append(lines[i]).append("\n");
+                new AlertDialog.Builder(this).setTitle("الكود مرقّم الأسطر")
+                        .setMessage(sb.toString()).setPositiveButton("تم", null).show();
+            }));
+            panel.addView(r3);
+            panel.addView(label("النتيجة تظهر بوضوح على المسرح وعلى المستقبل، والخطأ يُشرح بالعربية.", 13));
+        });
+    }
+    // Searchable button registry: name -> section/action
+    Map<String,Runnable> buttonActions() {
+        Map<String,Runnable> m=new LinkedHashMap<>();
+        m.put("تجهيز الشاشة",()->setPrepareMode(true));
+        m.put("إرسال الآن",this::pushScene);
+        m.put("إزالة النص",()->removeKind("text"));
+        m.put("إزالة الفيديو",()->removeKind("video"));
+        m.put("إزالة الصورة",()->removeKind("image"));
+        m.put("إزالة الصوت",()->removeKind("audio"));
+        m.put("إزالة الإيموجي",()->removeKind("emoji"));
+        m.put("إزالة الكل",()->removeKind("all"));
+        m.put("حذف أي عنصر مضاف",this::showElementsDelete);
+        m.put("النص والخطوط",()->{controlSection="text";buildPanel();});
+        m.put("الفيديو",()->{controlSection="video";buildPanel();});
+        m.put("الصورة والخلفيات",()->{controlSection="image";buildPanel();});
+        m.put("الصوت وفحصه",()->{controlSection="audio";buildPanel();});
+        m.put("الأسئلة",()->{controlSection="quiz";buildPanel();});
+        m.put("كود Python",()->{controlSection="code";buildPanel();});
+        m.put("حفظ المشهد",this::saveSceneDialog);
+        m.put("المشاهد المحفوظة",this::showSavedScenes);
+        m.put("تعديل الأزرار",()->{controlSection="buttons";buildPanel();});
+        m.put("تراجع",this::undoScene);
+        return m;
+    }
+    void searchButtons(String q) {
+        String query=q==null?"":q.trim();
+        List<String> names=new ArrayList<>();
+        for (String n: buttonActions().keySet())
+            if (query.isEmpty() || n.contains(query) || buttonLabels.getOrDefault(n,n).contains(query)) names.add(n);
+        if (names.isEmpty()) { toast("لا زر بهذا الاسم"); return; }
+        final List<String> sortedNames = UiSimplify.primaryFirst(controlSection, names);
+        new AlertDialog.Builder(this).setTitle("نتائج بحث الأزرار")
+            .setItems(sortedNames.toArray(new String[0]),(d,w)->buttonActions().get(sortedNames.get(w)).run()).show();
+    }
+    boolean buttonPrefsLoaded=false;
+    void loadButtonPrefs() {
+        if (buttonPrefsLoaded) return; buttonPrefsLoaded=true;
+        try {
+            JSONObject o=new JSONObject(getPreferences(MODE_PRIVATE).getString("buttonPrefs","{}"));
+            JSONObject labels=o.optJSONObject("labels"); if(labels!=null){Iterator<String> it=labels.keys();while(it.hasNext()){String k=it.next();buttonLabels.put(k,labels.optString(k));}}
+            JSONObject sizes=o.optJSONObject("sizes"); if(sizes!=null){Iterator<String> it=sizes.keys();while(it.hasNext()){String k=it.next();buttonSizes.put(k,sizes.optInt(k,15));}}
+            JSONArray order=o.optJSONArray("order"); if(order!=null)for(int i=0;i<order.length();i++)buttonOrder.add(order.optString(i));
+            JSONArray hidden=o.optJSONArray("hidden"); if(hidden!=null)for(int i=0;i<hidden.length();i++)hiddenButtons.add(hidden.optString(i));
+        } catch(Exception e){}
+    }
+    void saveButtonPrefs() {
+        try {
+            JSONObject o=new JSONObject();
+            o.put("labels",new JSONObject(buttonLabels)); o.put("sizes",new JSONObject(buttonSizes));
+            o.put("order",new JSONArray(buttonOrder)); o.put("hidden",new JSONArray(hiddenButtons));
+            getPreferences(MODE_PRIVATE).edit().putString("buttonPrefs",o.toString()).apply();
+        } catch(Exception e){}
+    }
+    void buildButtonsSection() {
+        panel.addView(head("الأزرار والمشاهد"));
+        LinearLayout r = row();
+        r.addView(btn("حفظ المشهد الحالي", v -> saveSceneDialog()));
+        r.addView(btn("فتح مشهد محفوظ", v -> showSavedScenes()));
+        panel.addView(r);
+        panel.addView(label("تعديل كل زر (اسمه وحجمه وترتيبه وإخفاؤه) خلف «متقدم» في الأسفل، ويُحفظ على الجهاز.", 13));
+        advancedPart(() -> {
+            List<String> names = new ArrayList<>(buttonActions().keySet());
+            names.sort(Comparator.comparingInt(n -> { int i = buttonOrder.indexOf(n); return i < 0 ? 999 : i; }));
+            for (String n : names) {
+                String name = n;
+                panel.addView(bigBtn(buttonLabels.getOrDefault(name, name)
+                        + (hiddenButtons.contains(name) ? " (مخفي)" : ""),
+                        v -> customizeButton(name)));
+            }
+            panel.addView(bigBtn("استعادة الأزرار الافتراضية", v -> {
+                buttonLabels.clear(); buttonSizes.clear(); buttonOrder.clear(); hiddenButtons.clear();
+                saveButtonPrefs(); buildPanel(); toast("استُعيدت الأزرار");
+            }));
+        });
+    }
+    void customizeButton(String name) {
+        EditText nameIn=input("اسم الزر الجديد",buttonLabels.getOrDefault(name,name));
+        String[] opts={"حفظ الاسم","تكبير الزر","تصغير الزر","نقله للأعلى","نقله للأسفل",
+            hiddenButtons.contains(name)?"إظهار الزر":"إخفاء الزر","تشغيل الزر الآن"};
+        LinearLayout box=col(); box.addView(nameIn);
+        new AlertDialog.Builder(this).setTitle("تعديل زر: "+name).setView(box)
+            .setItems(opts,(d,w)->{
+                List<String> order=new ArrayList<>(buttonActions().keySet());
+                if(!buttonOrder.isEmpty())order=new ArrayList<>(buttonOrder);
+                int idx=order.indexOf(name);
+                switch(w){
+                    case 0: buttonLabels.put(name,nameIn.getText().toString().trim()); break;
+                    case 1: buttonSizes.put(name,Math.min(26,buttonSizes.getOrDefault(name,15)+2)); break;
+                    case 2: buttonSizes.put(name,Math.max(11,buttonSizes.getOrDefault(name,15)-2)); break;
+                    case 3: if(idx>0){order.remove(idx);order.add(idx-1,name);} buttonOrder.clear();buttonOrder.addAll(order); break;
+                    case 4: if(idx>=0&&idx<order.size()-1){order.remove(idx);order.add(idx+1,name);} buttonOrder.clear();buttonOrder.addAll(order); break;
+                    case 5: if(hiddenButtons.contains(name))hiddenButtons.remove(name);else hiddenButtons.add(name); break;
+                    case 6: buttonActions().get(name).run(); return;
+                }
+                saveButtonPrefs(); buildPanel(); toast("حُفظ تعديل الزر");
+            }).setNegativeButton("إغلاق",null).show();
+    }
+    JSONObject savedScenes() {
+        try { return new JSONObject(getPreferences(MODE_PRIVATE).getString("savedScenes","{}")); }
+        catch(Exception e){ return new JSONObject(); }
+    }
+    void saveSceneDialog() {
+        EditText nameIn=input("اسم المشهد","مشهد "+new SimpleDateFormat("HH:mm",Locale.US).format(new Date()));
+        new AlertDialog.Builder(this).setTitle("حفظ مشهد جاهز").setView(nameIn)
+            .setPositiveButton("احفظ", (d,w)->{
+                try { JSONObject all=savedScenes(); all.put(nameIn.getText().toString().trim(),scene.toString());
+                    getPreferences(MODE_PRIVATE).edit().putString("savedScenes",all.toString()).apply();
+                    toast("حُفظ المشهد"); } catch(Exception e){ toast("تعذر الحفظ"); }
+            }).setNegativeButton("إلغاء",null).show();
+    }
+    void showSavedScenes() {
+        JSONObject all=savedScenes(); List<String> names=new ArrayList<>();
+        Iterator<String> it=all.keys(); while(it.hasNext())names.add(it.next());
+        if(names.isEmpty()){toast("لا مشاهد محفوظة بعد");return;}
+        Collections.sort(names);
+        new AlertDialog.Builder(this).setTitle("المشاهد المحفوظة — اضغط للفتح، مطوّلًا في القائمة التالية للحذف")
+            .setItems(names.toArray(new String[0]),(d,w)->{
+                String[] act={"فتح وإرسال","فتح للتجهيز دون إرسال","حذف المشهد"};
+                new AlertDialog.Builder(this).setTitle(names.get(w)).setItems(act,(d2,w2)->{
+                    if(w2==2){all.remove(names.get(w));getPreferences(MODE_PRIVATE).edit().putString("savedScenes",all.toString()).apply();toast("حُذف المشهد");return;}
+                    try{JSONObject loaded=sanitizeScene(new JSONObject(all.optString(names.get(w))));
+                        if(loaded!=null){scene=loaded;selected=0;refresh();if(w2==0)pushScene();else setPrepareMode(true);}}catch(Exception e){}
+                }).show();
+            }).show();
     }
     View qrView() {
         View v = new View(this) {
@@ -574,11 +1242,11 @@ public class MainActivity extends Activity {
         syncPanel();
     }
     void deleteRegion() {
-        JSONArray r = regions(); if (r.length() <= 1) { toast("يبقى عنصر واحد على الأقل"); return; }
+        JSONArray r = regions(); if (r.length() == 0) { toast("لا عنصر لحذفه"); return; }
         JSONArray n = new JSONArray();
         for (int i = 0; i < r.length(); i++) if (i != selected) n.put(r.optJSONObject(i));
         try { scene.put("regions", n); } catch (Exception e) {}
-        selected = 0; syncPanel();
+        selected = 0; syncPanel(); refresh(); pushScene(); toast("حُذف العنصر");
     }
     void bumpZ(int d) { JSONObject s = sel(); if (s != null) try { s.put("z", s.optInt("z") + d); } catch (Exception e) {} refresh(); }
     void cycleColors() {
@@ -602,9 +1270,89 @@ public class MainActivity extends Activity {
     }
     void showFonts() {
         String[] names=new String[FONT_FILES.length];
-        for(int i=0;i<names.length;i++) names[i]=(i+1)+". "+FONT_FILES[i].replace(".ttf","");
-        new AlertDialog.Builder(this).setTitle("خطوط Typewriter Studio الـ39 — معاينة عند الاختيار")
-          .setItems(names,(d,w)->{JSONObject s=sel(); if(s!=null)try{s.put("font",FONT_FILES[w]);}catch(Exception e){} refresh(); pushScene();}).show();
+        for(int i=0;i<names.length;i++) names[i]=(i+1)+". "+UiSimplify.fontArabicName(i)
+                +" ("+FONT_FILES[i].replace(".ttf","")+")";
+        new AlertDialog.Builder(this).setTitle("خطوط Typewriter Studio الـ39 — ثابتة على الجهازين")
+          .setItems(names,(d,w)->{JSONObject s=sel(); if(s!=null)try{s.put("font",FONT_FILES[w]);}catch(Exception e){} toast("الخط: "+UiSimplify.fontArabicName(w)); refresh(); pushScene();}).show();
+    }
+    // ---- 7.0: أنماط وحجوم وطبقات وخلفية ومكتبات ----
+    void cycleRegionField(String field, String[] modes, String[] labels, String title) {
+        JSONObject s = sel(); if (s == null) { toast("اختر عنصرًا أولًا"); return; }
+        String next = UiSimplify.nextInCycle(modes, s.optString(field, modes[0]));
+        try { s.put(field, next); s.put("animAt", System.currentTimeMillis()); } catch (Exception e) {}
+        toast(title + ": " + UiSimplify.cycleLabel(modes, labels, next));
+        refresh(); pushScene();
+    }
+    void cyclePresetSize() {
+        JSONObject s = sel(); if (s == null) { toast("اختر عنصرًا أولًا"); return; }
+        String next = UiSimplify.nextInCycle(UiSimplify.PRESET_SIZES, s.optString("preset", "original"));
+        int[] r = UiSimplify.presetRect(next, STAGE_W, STAGE_H, s.optInt("w"), s.optInt("h"));
+        try { s.put("preset", next); s.put("x", r[0]); s.put("y", r[1]); s.put("w", r[2]); s.put("h", r[3]); } catch (Exception e) {}
+        toast("الحجم: " + UiSimplify.cycleLabel(UiSimplify.PRESET_SIZES, UiSimplify.PRESET_SIZE_LABELS, next));
+        syncPanel(); refresh(); pushScene();
+    }
+    void cycleRegionInt(String field, int[] values, String title, String unit) {
+        JSONObject s = sel(); if (s == null) { toast("اختر عنصرًا أولًا"); return; }
+        int cur = s.optInt(field, values[0]), next = values[0];
+        for (int i = 0; i < values.length; i++) if (values[i] == cur) next = values[(i + 1) % values.length];
+        try { s.put(field, next); } catch (Exception e) {}
+        toast(title + ": " + next + unit);
+        refresh(); pushScene();
+    }
+    void cycleTextPosition() {
+        JSONObject s = sel(); if (s == null) { toast("اختر عنصرًا أولًا"); return; }
+        int pos = (s.optInt("pos9", -1) + 1) % 9;
+        int[] xs = {40, (STAGE_W - s.optInt("w")) / 2, STAGE_W - s.optInt("w") - 40};
+        int[] ys = {120, (STAGE_H - s.optInt("h")) / 2, STAGE_H - s.optInt("h") - 220};
+        String[] names = {"أعلى يمين", "أعلى وسط", "أعلى يسار", "وسط يمين", "الوسط", "وسط يسار",
+                "أسفل يمين", "أسفل وسط", "أسفل يسار"};
+        try { s.put("pos9", pos); s.put("x", Math.max(0, xs[pos % 3])); s.put("y", Math.max(0, ys[pos / 3])); } catch (Exception e) {}
+        toast("موضع النص: " + names[pos]);
+        syncPanel(); refresh(); pushScene();
+    }
+    void toggleLayer(String key, String name) {
+        try { scene.put(key, !scene.optBoolean(key)); } catch (Exception e) {}
+        toast(name + ": " + (scene.optBoolean(key) ? "مخفية" : "ظاهرة"));
+        refresh(); pushScene();
+    }
+    void distributeRegions() {
+        int n = regions().length();
+        if (n < 2) { toast("أضف عنصرين على الأقل للتوزيع"); return; }
+        int w = Math.min(420, STAGE_W / n);
+        int[] xs = UiSimplify.distributeX(n, STAGE_W, w);
+        try {
+            for (int i = 0; i < n; i++) {
+                JSONObject r = regions().optJSONObject(i);
+                if (r != null && !r.optBoolean("locked")) { r.put("x", xs[i]); r.put("w", w); }
+            }
+        } catch (Exception e) {}
+        toast("وُزّعت العناصر بمسافات متساوية");
+        refresh(); pushScene();
+    }
+    void showPythonModules() {
+        List<String[]> mods = UiSimplify.searchModules("");
+        String[] names = new String[mods.size()];
+        for (int i = 0; i < mods.size(); i++) names[i] = mods.get(i)[0] + " — " + mods.get(i)[1] + " (مدمجة)";
+        new AlertDialog.Builder(this)
+                .setTitle("مكتبات Python المدمجة دون نت — اضغط لاختبارها")
+                .setItems(names, (d, w) -> {
+                    String[] m = mods.get(w);
+                    io.execute(() -> {
+                        String out;
+                        try { out = MiniPython.run(m[2], new ArrayList<>()); }
+                        catch (Exception e) { out = "خطأ: " + e.getMessage(); }
+                        String result = out;
+                        ui.post(() -> new AlertDialog.Builder(this)
+                                .setTitle(m[0] + " — " + m[1])
+                                .setMessage("جاهزة قبل البث وتعمل دون نت داخل المحاكاة الآمنة.\n"
+                                        + "تنزيل PyPI الحقيقي يحتاج نت فلا يُدّعى هنا.\n\n"
+                                        + "اختبار سريع:\n" + m[2] + "\nالنتيجة: " + result)
+                                .setPositiveButton("استخدمها في المحرر", (d2, w2) -> {
+                                    pyInput.setText(m[2]); controlSection = "code"; buildPanel();
+                                })
+                                .setNegativeButton("إغلاق", null).show());
+                    });
+                }).setNegativeButton("إغلاق", null).show();
     }
 
     // ---------- templates ----------
@@ -821,7 +1569,7 @@ public class MainActivity extends Activity {
     void cycleSoundPath(Button b) {
         int i = Arrays.asList(SOUND_PATHS).indexOf(soundPath);
         soundPath = SOUND_PATHS[(i + 1) % SOUND_PATHS.length];
-        b.setText("مسار الصوت: " + soundPath);
+        if (b != null) b.setText("مسار الصوت: " + soundPath);
         toast("الحالة على هذا الجهاز: " + pathStatus(soundPath));
         if (soundPath.startsWith("ج")) toast("تحذير معلن: صوت الغرفة قد يُسمع عبر المكبر");
     }
@@ -1602,8 +2350,8 @@ public class MainActivity extends Activity {
     }
     void cycleAnim() {
         JSONObject s = sel(); if (s == null) return;
-        String[] modes = {"none", "fade", "slide", "pulse", "glow", "words", "wave", "bounce"};
-        String[] labels = {"بلا حركة", "تلاشٍ", "انزلاق", "نبض", "توهج", "كلمة كلمة (عربي متصل)", "تموّج", "قفز"};
+        String[] modes = UiSimplify.ANIM_MODES;
+        String[] labels = UiSimplify.ANIM_LABELS;
         int i = Arrays.asList(modes).indexOf(s.optString("anim", "none"));
         try { s.put("anim", modes[(i + 1) % modes.length]); s.put("animAt", System.currentTimeMillis()); } catch (Exception e) {}
         toast("حركة النص: " + labels[(i + 1) % modes.length]);
@@ -1762,13 +2510,13 @@ public class MainActivity extends Activity {
         refresh(); pushScene();
     }
     void cycleTransition() {
-        String[] modes = {"fade", "curtain", "slide", "none"};
+        String[] modes = UiSimplify.TRANSITION_MODES;
         int i = Arrays.asList(modes).indexOf(scene.optString("transition", "fade"));
         try {
             scene.put("transition", modes[(i + 1) % modes.length]);
             scene.put("transitionAt", System.currentTimeMillis());
         } catch (Exception e) {}
-        toast("انتقال المشهد: " + modes[(i + 1) % modes.length]);
+        toast("انتقال المشهد: " + UiSimplify.TRANSITION_LABELS[(i + 1) % modes.length]);
         refresh(); pushScene();
     }
     String explainPythonError(String err) {
@@ -1936,7 +2684,7 @@ public class MainActivity extends Activity {
     void cyclePerf(Button b) {
         String[] m = {"خفيف", "متوازن", "كامل"};
         perfMode = m[(Arrays.asList(m).indexOf(perfMode) + 1) % m.length];
-        b.setText("الأداء: " + perfMode);
+        if (b != null) b.setText("الأداء: " + perfMode);
         toast(perfMode.equals("خفيف") ? "وضع خفيف: مناطق أقل وانتقالات بسيطة" : "وضع " + perfMode);
     }
     void preflight() { preflightReal(); }
@@ -2073,10 +2821,11 @@ public class MainActivity extends Activity {
         return host;
     }
     void startReceiver() {
-        role = Role.RECEIVER;
-        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(Color.WHITE);
-        l.addView(title("المستقبل", 36, NAVY));
-        l.addView(label("الاتصال في ٣ خطوات:\n١ صِل الجهازين بنقطة اتصال واحدة أو الواي فاي نفسه (دون نت).\n٢ انتظر «وُجد المرسل» هنا، ثم أدخل رمز الستة أرقام من شاشة المرسل.\n٣ اضغط «اتصل» ووافق على المرسل.", 17));
+        role = Role.RECEIVER; receiverHasScene = false; immersive(true);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(UiSimplify.BG);
+        l.addView(title("المستقبل", 36, UiSimplify.NAVY));
+        l.addView(label(UiSimplify.stepsFor("receiver"), 17));
         discoverStatus = label("نبحث عن المرسل تلقائيًا…", 17);
         l.addView(discoverStatus);
         codeInput = input("رمز الاقتران — ٦ أرقام من شاشة المرسل", "");
@@ -2086,15 +2835,17 @@ public class MainActivity extends Activity {
                 getPreferences(MODE_PRIVATE).getString("lastIp", ""));
         l.addView(ipInput);
         l.addView(bigBtn("اتصل بالمرسل", v -> connectReceiver()));
-        l.addView(bigBtn("ابحث عن المرسل تلقائيًا من جديد", v -> searchSenderUi(true)));
-        l.addView(bigBtn("امسح QR من المرسل (بديل سريع)", v -> {
-            Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
-            try { startActivityForResult(i, 99); } catch (Exception e) { toast("لا كاميرا متاحة، أدخل الرمز يدويًا"); }
-        }));
-        l.addView(bigBtn("Wi-Fi Direct: ابحث عن المرسل", v -> wifiDirectReceiver()));
-        l.addView(bigBtn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
         l.addView(bigBtn("رجوع", v -> showHome()));
-        setContentView(l);
+        addAdvancedTo(l, "receiver", () -> {
+            panel.addView(bigBtn("ابحث عن المرسل تلقائيًا من جديد", v -> searchSenderUi(true)));
+            panel.addView(bigBtn("امسح QR من المرسل (بديل سريع)", v -> {
+                Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+                try { startActivityForResult(i, 99); } catch (Exception e) { toast("لا كاميرا متاحة، أدخل الرمز يدويًا"); }
+            }));
+            panel.addView(bigBtn("Wi-Fi Direct: ابحث عن المرسل", v -> wifiDirectReceiver()));
+            panel.addView(bigBtn("قطع Wi-Fi Direct", v -> wifiDirectOff()));
+        });
+        sv.addView(l); setContentView(sv);
         searchSenderUi(false);
     }
     void searchSenderUi(boolean fullSubnet) {
@@ -2251,6 +3002,10 @@ public class MainActivity extends Activity {
                         lastPongMs = System.currentTimeMillis(); connected = true;
                         long t0 = m.optLong("t", 0);
                         if (t0 > 0) lastRtt = (System.currentTimeMillis() - t0) + "ms";
+                    } else if (type.equals("scene_ack")) {
+                        lastAckedSceneVersion = Math.max(lastAckedSceneVersion, m.optLong("version"));
+                        lastPongMs = System.currentTimeMillis(); connected = true;
+                        setStatus("وصل المشهد " + lastAckedSceneVersion + " للمستقبل ✓");
                     } else if (type.equals("status")) {
                         receiverStatus = m.optString("body");
                     } else if (type.equals("file_resume") || type.equals("file_ack")) {
@@ -2287,14 +3042,19 @@ public class MainActivity extends Activity {
                 switch (type) {
                     case "scene": {
                         long ver = m.optLong("version");
-                        if (ver <= sceneVersion && sceneVersion != 0) break;
+                        if (ver <= sceneVersion && sceneVersion != 0) {
+                            JSONObject ack = msg("scene_ack",""); ack.put("version", sceneVersion); sendJson(ack);
+                            break;
+                        }
                         JSONObject incoming = sanitizeScene(new JSONObject(m.optString("body")));
                         if (incoming == null) break;
                         sceneVersion = ver; scene = incoming;
                         long epoch = m.optLong("epoch", 0);
                         if (epoch > 0) sceneStartMs = epoch;
-                        connected = true; lastPongMs = System.currentTimeMillis();
+                        connected = true; lastPongMs = System.currentTimeMillis(); receiverHasScene = true;
+                        ui.post(() -> { immersive(true); if (root != null) root.setBackgroundColor(Color.BLACK); });
                         refresh(); applyVideo();
+                        JSONObject ack = msg("scene_ack",""); ack.put("version", ver); sendJson(ack);
                         setStatus("يعرض المشهد المعتمد رقم " + ver);
                         break;
                     }
@@ -2471,6 +3231,13 @@ public class MainActivity extends Activity {
             JSONArray r = s.optJSONArray("regions");
             if (r == null) return null;
             JSONArray clean = new JSONArray();
+            java.util.Set<String> seenIds = new java.util.HashSet<>();
+            for (int i = r.length() - 1; i >= 0; i--) { // keep last copy only: no duplicates
+                JSONObject dup = r.optJSONObject(i); if (dup == null) continue;
+                String id = dup.optString("id");
+                if (id.isEmpty()) { id = UUID.randomUUID().toString().substring(0,8); dup.put("id", id); }
+                if (!seenIds.add(id)) r.remove(i);
+            }
             for (int i = 0; i < Math.min(24, r.length()); i++) {
                 JSONObject reg = r.optJSONObject(i); if (reg == null) continue;
                 reg.put("x", clamp(reg.optInt("x"), -200, STAGE_W));
@@ -2501,7 +3268,7 @@ public class MainActivity extends Activity {
                 }
                 clean.put(reg);
             }
-            if (clean.length() == 0) return null;
+            // empty scene is valid: user may delete everything
             s.put("regions", clean);
             if (!s.optString("bgImg").matches("[A-Za-z0-9._-]+\\.jpg")) s.put("bgImg", "");
             JSONObject q = s.optJSONObject("quiz");
@@ -2532,7 +3299,7 @@ public class MainActivity extends Activity {
         if (sessionToken.isEmpty()) sessionToken = UUID.randomUUID().toString();
         JSONObject m = msg("approved", ""); try { m.put("token", sessionToken); } catch (Exception e) {}
         sendJson(m);
-        connected = true; approved = true; lastPongMs = System.currentTimeMillis();
+        connected = true; approved = true; lastPongMs = System.currentTimeMillis(); lastAckedSceneVersion = 0; lastSentSceneBody = "";
         hideProgress();
         setStatus("مقترن بالمستقبل ✓ — اعرض الآن");
         pushScene();
@@ -2576,8 +3343,13 @@ public class MainActivity extends Activity {
             }
         }
         if (role != Role.SENDER) return;
-        sceneVersion++;
-        JSONObject m = msg("scene", scene.toString());
+        String body = scene.toString();
+        if (body.equals(lastSentSceneBody) && lastAckedSceneVersion == sceneVersion && sceneVersion > 0) {
+            setStatus("المشهد نفسه معروض ومؤكد ✓ لا تكرار");
+            return;
+        }
+        sceneVersion++; lastSentSceneBody = body;
+        JSONObject m = msg("scene", body);
         try { m.put("version", sceneVersion); m.put("epoch", sceneStartMs); } catch (Exception e) {}
         sendJson(m);
         setStatus(connected ? "أُرسل المشهد رقم " + sceneVersion : "المشهد جاهز — سيصل عند اقتران المستقبل");
@@ -3018,9 +3790,45 @@ public class MainActivity extends Activity {
         static Typeface customFont;
         final Map<String, Bitmap> imgCache = new HashMap<>();
         JSONArray curStroke;
+        float dragDx, dragDy, pinchDist; int dragIdx=-1;
         StageView(Context c) { super(c); setBackgroundColor(Color.BLACK); }
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (role == Role.RECEIVER && scene.optBoolean("lock")) return true; // locked stage
+            if (prepareMode && role != Role.RECEIVER) {
+                if (touchLock) return true;
+                float psc = Math.min(getWidth()/(float)STAGE_W, getHeight()/(float)STAGE_H);
+                float pox = (getWidth()-STAGE_W*psc)/2, poy = (getHeight()-STAGE_H*psc)/2;
+                int px = (int)((e.getX()-pox)/psc), py = (int)((e.getY()-poy)/psc);
+                if (e.getPointerCount() >= 2) {
+                    float dx=e.getX(0)-e.getX(1), dy=e.getY(0)-e.getY(1);
+                    float dist=(float)Math.hypot(dx,dy);
+                    JSONObject selR=sel();
+                    if (selR!=null && pinchDist>0 && dist>0) {
+                        float k=dist/pinchDist;
+                        try{selR.put("w",clamp((int)(selR.optInt("w")*k),40,STAGE_W));
+                            selR.put("h",clamp((int)(selR.optInt("h")*k),40,STAGE_H));}catch(Exception ex){}
+                    }
+                    pinchDist=dist; invalidate(); return true;
+                }
+                pinchDist=0;
+                if (e.getAction()==MotionEvent.ACTION_DOWN) {
+                    dragIdx=-1;
+                    JSONArray rr=regions();
+                    for(int i=rr.length()-1;i>=0;i--){JSONObject r=rr.optJSONObject(i);if(r==null)continue;
+                        if(px>=r.optInt("x")&&px<=r.optInt("x")+r.optInt("w")&&py>=r.optInt("y")&&py<=r.optInt("y")+r.optInt("h")){
+                            dragIdx=i;selected=i;dragDx=px-r.optInt("x");dragDy=py-r.optInt("y");break;}}
+                    invalidate(); return true;
+                }
+                if (e.getAction()==MotionEvent.ACTION_MOVE && dragIdx>=0) {
+                    JSONObject r=regions().optJSONObject(dragIdx);
+                    if(r!=null&&!r.optBoolean("locked"))try{
+                        r.put("x",clamp((int)(px-dragDx),-100,STAGE_W-40));
+                        r.put("y",clamp((int)(py-dragDy),-100,STAGE_H-40));}catch(Exception ex){}
+                    invalidate(); return true;
+                }
+                if (e.getAction()==MotionEvent.ACTION_UP) { dragIdx=-1; setStatus("جهّزت العنصر — اضغط «إرسال الآن»"); return true; }
+                return true;
+            }
             if (pointerMode && role != Role.RECEIVER) {
                 float sc2 = Math.min(getWidth() / (float) STAGE_W, getHeight() / (float) STAGE_H);
                 float ox2 = (getWidth() - STAGE_W * sc2) / 2, oy2 = (getHeight() - STAGE_H * sc2) / 2;
@@ -3063,9 +3871,29 @@ public class MainActivity extends Activity {
             cv.save(); cv.translate(ox, oy); cv.scale(sc, sc);
             cv.clipRect(0, 0, STAGE_W, STAGE_H);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            if (role == Role.RECEIVER && !receiverHasScene) {
+                p.setColor(Color.WHITE); cv.drawRect(0,0,STAGE_W,STAGE_H,p);
+                cv.restore(); return;
+            }
             p.setColor(scene.optInt("bg", NAVY));
             cv.drawRect(0, 0, STAGE_W, STAGE_H, p);
-            drawBackground(cv, p);
+            String grad = scene.optString("bgGradient", "none");
+            if (!grad.equals("none") && !scene.optBoolean("hideBg")) {
+                int top = grad.equals("green") ? 0xFF14532D : grad.equals("sunset") ? 0xFF7C2D12
+                        : grad.equals("purple") ? 0xFF581C87 : 0xFF0B1F3A;
+                int bottom = grad.equals("green") ? 0xFF052E16 : grad.equals("sunset") ? 0xFFF59E0B
+                        : grad.equals("purple") ? 0xFF1E1B4B : 0xFF155E75;
+                Paint gp2 = new Paint();
+                gp2.setShader(new LinearGradient(0, 0, 0, STAGE_H, top, bottom, Shader.TileMode.CLAMP));
+                cv.drawRect(0, 0, STAGE_W, STAGE_H, gp2);
+            }
+            if (!scene.optBoolean("hideBg")) drawBackground(cv, p);
+            int bgDim = scene.optInt("bgDim", 0);
+            if (bgDim > 0) {
+                Paint dp = new Paint();
+                dp.setColor(Color.argb(Math.min(255, bgDim), 0, 0, 0));
+                cv.drawRect(0, 0, STAGE_W, STAGE_H, dp);
+            }
             if (scene.optBoolean("emergency")) {
                 drawText(cv, "توقف مؤقت", 60, 800, 960, 200, 100, Color.WHITE, "sans");
                 cv.restore(); return;
@@ -3081,8 +3909,14 @@ public class MainActivity extends Activity {
             sorted.sort(Comparator.comparingInt(a -> a.optInt("z")));
             for (JSONObject reg : sorted) {
                 if (!reg.optBoolean("visible", true) || !timelineVisible(reg)) continue;
+                String rt = reg.optString("type");
+                if (scene.optBoolean("hideText") && (rt.equals("text") || rt.equals("ticker"))) continue;
+                if (scene.optBoolean("hideImage") && (rt.equals("image") || rt.equals("gallery"))) continue;
+                if (scene.optBoolean("hideCode") && rt.equals("code")) continue;
                 drawRegion(cv, reg);
             }
+            if (scene.optBoolean("watermark"))
+                drawText(cv, "WALIBRA", STAGE_W - 330, STAGE_H - 110, 300, 80, 44, 0xCCFFFFFF, "sans");
             if (safeZones && role != Role.RECEIVER) {
                 Paint zp=new Paint(); zp.setColor(0x88FF0000); zp.setStyle(Paint.Style.STROKE); zp.setStrokeWidth(6);
                 cv.drawRect(0,1500,760,1920,zp); cv.drawRect(880,900,1080,1750,zp); cv.drawRect(0,0,1080,180,zp);
@@ -3109,6 +3943,12 @@ public class MainActivity extends Activity {
                 cv.drawCircle(ptr.optInt("x"), ptr.optInt("y"), 64, pp);
                 pp.setStyle(Paint.Style.FILL);
                 cv.drawCircle(ptr.optInt("x"), ptr.optInt("y"), 14, pp);
+            }
+            if (prepareMode && role != Role.RECEIVER) {
+                JSONObject sr = sel();
+                if (sr != null) { Paint op=new Paint(Paint.ANTI_ALIAS_FLAG); op.setColor(GOLD);
+                    op.setStyle(Paint.Style.STROKE); op.setStrokeWidth(8);
+                    cv.drawRoundRect(sr.optInt("x"),sr.optInt("y"),sr.optInt("x")+sr.optInt("w"),sr.optInt("y")+sr.optInt("h"),28,28,op); }
             }
             drawSpeakHighlight(cv);
             drawTransition(cv);
@@ -3196,9 +4036,22 @@ public class MainActivity extends Activity {
                 float w = STAGE_W / 2f * (1 - k);
                 cv.drawRect(0, 0, w, STAGE_H, tp);
                 cv.drawRect(STAGE_W - w, 0, STAGE_W, STAGE_H, tp);
-            } else if (tr.equals("slide")) {
-                tp.setColor(Color.argb((int) (160 * (1 - k)), 11, 31, 58));
-                cv.drawRect(STAGE_W * k, 0, STAGE_W, STAGE_H, tp);
+            } else if (tr.equals("slide") || tr.equals("page")) {
+                tp.setColor(Color.argb((int) (200 * (1 - k)), 11, 31, 58));
+                float edge = tr.equals("page") ? STAGE_W * k * k : STAGE_W * k;
+                cv.drawRect(edge, 0, STAGE_W, STAGE_H, tp);
+                if (tr.equals("page")) {
+                    tp.setColor(Color.argb((int) (120 * (1 - k)), 245, 197, 66));
+                    cv.drawRect(edge, 0, edge + 26, STAGE_H, tp);
+                }
+            } else if (tr.equals("cube")) {
+                tp.setColor(Color.argb((int) (170 * (1 - k)), 11, 31, 58));
+                cv.drawRect(0, 0, STAGE_W * (1 - k) / 2, STAGE_H, tp);
+                cv.drawRect(STAGE_W * (1 + k) / 2, 0, STAGE_W, STAGE_H, tp);
+            } else if (tr.equals("portal")) {
+                tp.setColor(Color.argb((int) (190 * (1 - k)), 56, 189, 248));
+                tp.setStyle(Paint.Style.STROKE); tp.setStrokeWidth(18 + 90 * k);
+                cv.drawCircle(STAGE_W / 2f, STAGE_H / 2f, 120 + 900 * k, tp);
             } else {
                 tp.setColor(Color.argb((int) (200 * (1 - k)), 0, 0, 0));
                 cv.drawRect(0, 0, STAGE_W, STAGE_H, tp);
@@ -3237,8 +4090,16 @@ public class MainActivity extends Activity {
             else if (anim.equals("pulse")) {
                 float k = 1f + (float) (Math.sin(System.currentTimeMillis() / 300.0) * 0.045);
                 cv.scale(k, k, x + w / 2f, y + h / 2f);
+            } else if (anim.equals("zoom") && animAge < 900) {
+                float k = 0.6f + 0.4f * (animAge / 900f);
+                cv.scale(k, k, x + w / 2f, y + h / 2f);
+            } else if (anim.equals("fall") && animAge < 900) {
+                cv.translate(0, -(900 - animAge) / 900f * 500);
             }
+            if (r.optInt("rotation", 0) != 0)
+                cv.rotate(r.optInt("rotation"), x + w / 2f, y + h / 2f);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setAlpha(Math.max(0, Math.min(255, r.optInt("alpha", 255))));
             if (r.optInt("bg") != 0) {
                 p.setColor(r.optInt("bg"));
                 cv.drawRoundRect(x, y, x + w, y + h, 36, 36, p);
@@ -3261,7 +4122,20 @@ public class MainActivity extends Activity {
                             if (imgCache.size() > 12) imgCache.clear();
                             imgCache.put(key, bmp);
                         }
-                        if (bmp != null) cv.drawBitmap(bmp, null, new Rect(x, y, x + w, y + h), p);
+                        if (bmp != null) {
+                            String fit = r.optString("fit", "stretch");
+                            Rect dst = new Rect(x, y, x + w, y + h);
+                            if (!fit.equals("stretch") && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
+                                float scale = fit.equals("cover")
+                                        ? Math.max(w / (float) bmp.getWidth(), h / (float) bmp.getHeight())
+                                        : Math.min(w / (float) bmp.getWidth(), h / (float) bmp.getHeight());
+                                int dw = (int) (bmp.getWidth() * scale), dh = (int) (bmp.getHeight() * scale);
+                                dst = new Rect(x + (w - dw) / 2, y + (h - dh) / 2,
+                                        x + (w + dw) / 2, y + (h + dh) / 2);
+                                cv.save(); cv.clipRect(x, y, x + w, y + h);
+                                cv.drawBitmap(bmp, null, dst, p); cv.restore();
+                            } else cv.drawBitmap(bmp, null, dst, p);
+                        }
                     } else drawText(cv, r.optString("text"), x, y, w, h, r.optInt("size", 54), r.optInt("color", -1), r.optString("font"));
                     break;
                 }
@@ -3315,8 +4189,10 @@ public class MainActivity extends Activity {
                     break;
                 }
                 case "ticker": {
-                    long off = (System.currentTimeMillis() / 12) % (w + 900);
-                    drawText(cv, r.optString("text"), x + w - (int) off, y, w + 900, h, r.optInt("size", 56), Color.WHITE, "sans");
+                    int off = UiSimplify.tickerOffset(System.currentTimeMillis(),
+                            scene.optInt("tickerSpeed", 2), scene.optBoolean("tickerLtr"), w + 900);
+                    int tx = scene.optBoolean("tickerLtr") ? x - 900 + off : x + w - off;
+                    drawText(cv, r.optString("text"), tx, y, w + 900, h, r.optInt("size", 56), Color.WHITE, "sans");
                     break;
                 }
                 case "sticker": {
@@ -3422,10 +4298,15 @@ public class MainActivity extends Activity {
                 }
                 default: {
                     String text = r.optString("text");
-                    if (anim.equals("words") && !text.isEmpty()) {
+                    if ((anim.equals("words") || anim.equals("typewriter")) && !text.isEmpty()) {
                         String[] words = text.split("\s+");
                         int show = Math.min(words.length, 1 + (int) (animAge / 420));
                         text = String.join(" ", Arrays.copyOf(words, show));
+                        if (anim.equals("typewriter") && show < words.length && (System.currentTimeMillis() / 400) % 2 == 0) text += " \u258c";
+                    } else if (anim.equals("lines") && !text.isEmpty()) {
+                        String[] textLines = text.split("\n");
+                        int showLines = Math.min(textLines.length, 1 + (int) (animAge / 700));
+                        text = String.join("\n", Arrays.copyOf(textLines, showLines));
                     }
                     int col = r.optInt("color", -1);
                     if (anim.equals("glow")) {
@@ -3434,7 +4315,13 @@ public class MainActivity extends Activity {
                     }
                     if (anim.equals("fade") && animAge < 900)
                         col = Color.argb((int) (255 * animAge / 900), Color.red(col), Color.green(col), Color.blue(col));
-                    drawText(cv, text, x, y, w, h, r.optInt("size", 64), col, r.optString("font"));
+                    String style = r.optString("style", "normal");
+                    if (style.equals("shadow") || style.equals("outline3d")) {
+                        drawText(cv, text, x + 5, y + 6, w, h, r.optInt("size", 64), 0xAA000000, r.optString("font"));
+                        if (style.equals("outline3d"))
+                            drawText(cv, text, x - 3, y - 3, w, h, r.optInt("size", 64), GOLD, r.optString("font"));
+                    }
+                    drawTextStyled(cv, text, x, y, w, h, r.optInt("size", 64), col, r.optString("font"), style);
                 }
             }
             drawFrame(cv, r, x, y, w, h);
@@ -3595,10 +4482,19 @@ public class MainActivity extends Activity {
             if (expr.equals("متعب")) drawText(cv, "💤", cx + rad / 2, cy - rad, rad, rad / 2, 64, SKY, "sans");
         }
         void drawText(Canvas cv, String text, int x, int y, int w, int h, int size, int color, String font) {
+            drawTextStyled(cv, text, x, y, w, h, size, color, font, "normal");
+        }
+        void drawTextStyled(Canvas cv, String text, int x, int y, int w, int h, int size, int color, String font, String style) {
             if (text == null || text.isEmpty() || w <= 0) return;
             TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG);
             tp.setColor(color); tp.setTextSize(size);
-            tp.setTypeface(fontFor(font));
+            Typeface base = fontFor(font);
+            if ("bold".equals(style) || "outline3d".equals(style))
+                tp.setTypeface(Typeface.create(base, Typeface.BOLD));
+            else if ("italic".equals(style))
+                tp.setTypeface(Typeface.create(base, Typeface.ITALIC));
+            else tp.setTypeface(base);
+            if ("underline".equals(style)) tp.setUnderlineText(true);
             // Whole Arabic string in one layout: letters stay connected,
             // diacritics intact, RTL handled by the platform shaper.
             StaticLayout layout = StaticLayout.Builder
