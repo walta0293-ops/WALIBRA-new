@@ -1,0 +1,63 @@
+import com.walibra.local.*;
+import java.util.*;
+public class MoreImprovementsTest{
+ static int n=0; static void ok(boolean c,String m){n++;if(!c)throw new AssertionError(m);}
+ public static void main(String[] a){
+  ok("Welcome everyone".equals(MoreImprovements.translate("أهلًا وسهلًا بكم",0)),"tr phrase");
+  ok(MoreImprovements.translate("عبارة غير موجودة أبدًا",0)==null,"tr unknown null");
+  ok(MoreImprovements.translate("شكرًا",1)!=null,"tr fr");
+  ok(MoreImprovements.replySuggestions("ما هذا؟").size()>=2,"replies");
+  ok(MoreImprovements.remainingSegments(new HashSet<>(Arrays.asList("الترحيب"))).size()==4,"segments");
+  ok(MoreImprovements.parseLines("أ\nأ\nب").size()==2,"lines dedupe");
+  ok(MoreImprovements.nextStickerSize(340)==140,"sticker cycle");
+  ok(MoreImprovements.logoPos(0,1080,1920)[0]>0,"logo pos");
+  ok(MoreImprovements.liveSummary("تقرير",Arrays.asList("لحظة")).contains("لحظة"),"summary");
+  ok(MoreImprovements.looksLikeBackup("{\"scene\":{},\"savedScenes\":{}}"),"backup");
+  ok(MoreImprovements.linkQuality(true,50,0).startsWith("جيد"),"quality good");
+  ok(MoreImprovements.linkQuality(false,0,0).startsWith("ضعيف"),"quality weak");
+  ok(MoreImprovements.validPin("1234")&&!MoreImprovements.validPin("12"),"pin valid");
+  ok(MoreImprovements.pinMatches("1234",MoreImprovements.pinHash("1234")),"pin hash");
+  ok(!MoreImprovements.pinMatches("9999",MoreImprovements.pinHash("1234")),"pin wrong");
+  ok(MoreImprovements.adaptiveQuality(500,0,false).startsWith("خفيفة"),"adaptive weak");
+  ok(MoreImprovements.clampAvOffset(9)==5&&MoreImprovements.avOffsetLabel(-2).contains("الصورة قبل"),"av offset");
+  ok(MoreImprovements.searchAll("شكر",Arrays.asList("شكرًا لكم","مرحبًا")).size()==1,"search");
+  ok(MoreImprovements.shortcutsFirst(Arrays.asList("خاصتي"),Arrays.asList("عام","خاصتي")).get(0).equals("خاصتي"),"shortcuts first");
+  ok(MoreImprovements.parseBattery("بطارية 42% — حرارة")==42,"parse battery");
+  ok(MoreImprovements.batteryWarning(10,90).contains("10"),"battery warn");
+  ok(MoreImprovements.waitingText(0).contains("نبدأ"),"waiting");
+  ok(MoreImprovements.characterExpr("شكرًا لكم").equals("يحتفل"),"expr");
+  ok(MoreImprovements.cardParts("أهلًا بكم، نوّرتم البث")[0].contains("أهلًا"),"card");
+  ok(MoreImprovements.viewerHighlight("أحمد",true).contains("أحمد"),"highlight");
+  ok(MoreImprovements.autoFontSize("قصير")>MoreImprovements.autoFontSize("نص طويل جدًا ".repeat(10)),"auto font");
+  ok(MoreImprovements.topicPhrases("تعليم").size()>=3,"topic phrases");
+  ok(MoreImprovements.goalProgress("متابعون",5,10).contains("50"),"goal");
+  ok(MoreImprovements.silenceAdvice(200000).contains("طويل"),"silence");
+  ok(MoreImprovements.storyCaption(0,3,"بداية").contains("1"),"story");
+  ok(MoreImprovements.speechPauses("أهلا بكم كيف الحال؟ نبدأ الآن").contains("؟"),"pauses");
+  ok(MoreImprovements.speechChunks("واحد. اثنان؟ ثلاثة").size()==3,"chunks");
+  ok(MoreImprovements.tashkeel("مرحبا").contains("مَرْحَبًا"),"tashkeel");
+  ok(MoreImprovements.nextZoom(2f)==1f,"zoom cycle");
+  ok(MoreImprovements.copySceneName("مشهد").contains("نسخة"),"copy scene");
+  ok(MoreImprovements.visibleQuestions(Arrays.asList("أ","ب"),new HashSet<>(Arrays.asList(0)),true).size()==1,"hide answered");
+  ok(MoreImprovements.qualityChart(Arrays.asList(50,300)).contains("50ms"),"chart");
+  ok(MoreImprovements.biometricNote(false,false).contains("لا بصمة"),"biometric note");
+  ok(MoreImprovements.quickCheck(true,90,80,true).contains("متصل"),"quick check");
+  ok(MoreImprovements.previewSummary("نص",true,true).contains("صورة"),"preview 73");
+  ok(MoreImprovements.favoritesFirst(Arrays.asList("ب"),Arrays.asList("أ","ب")).get(0).equals("ب"),"fav 76");
+  ok(MoreImprovements.alertLevel(false,90).equals("red"),"alert 77");
+  ok(MoreImprovements.sectionExplain("المزيد").length()>5,"explain 78");
+  ok(MoreImprovements.clampBrightness(2f)==1f,"bright 81");
+  ok(MoreImprovements.autosaveDue(70000,0),"autosave 82");
+  ok(MoreImprovements.quickAvTest(true,true).contains("يصل"),"av 84");
+  ok(MoreImprovements.bluetoothNote(false).contains("الساعة"),"bt 85");
+  ok(MoreImprovements.viewerCountText(12).contains("12"),"viewers 87");
+  ok(MoreImprovements.errorLog(Arrays.asList()).contains("لا أخطاء"),"errlog 92");
+  ok(MoreImprovements.allReady(true,true,true,90).contains("جاهز"),"ready 96");
+  ok(MoreImprovements.numberWords("عندي 3 أسئلة و100 متابع").contains("ثلاثة"),"numbers speech");
+  ok(MoreImprovements.contrastRatio(0xFFFFFFFF,0xFF000000)>10,"contrast");
+  ok(MoreImprovements.readableTextColor(0xFF000000)==0xFFFFFFFF,"readable");
+  ok(MoreImprovements.fileSizeAdvice(200L*1048576,120L*1048576).contains("أكبر"),"file advice");
+  ok(MoreImprovements.heatAdvice(45).contains("مرتفعة"),"heat");
+  System.out.println("MoreImprovementsTest OK "+n);
+ }
+}

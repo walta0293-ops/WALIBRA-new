@@ -1,0 +1,105 @@
+{
+ "bg": 4279179050,
+ "bgImg": "night_mosque.jpg",
+ "break": false,
+ "emergency": false,
+ "regions": [
+  {
+   "id": "bundled020",
+   "type": "text",
+   "x": 60,
+   "y": 260,
+   "w": 960,
+   "h": 320,
+   "z": 20,
+   "visible": true,
+   "text": "حكاية الليلة",
+   "size": 108,
+   "color": 4294296898,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Amiri-Bold.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled021",
+   "type": "text",
+   "x": 90,
+   "y": 680,
+   "w": 900,
+   "h": 640,
+   "z": 21,
+   "visible": true,
+   "text": "كان يا ما كان…\nاكتب حكايتك هنا سطرًا سطرًا",
+   "size": 68,
+   "color": 4294967295,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Amiri-Regular.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled022",
+   "type": "character",
+   "x": 390,
+   "y": 1400,
+   "w": 300,
+   "h": 300,
+   "z": 22,
+   "visible": true,
+   "text": "",
+   "size": 60,
+   "color": 4294967295,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Cairo.ttf",
+   "expr": "ينام",
+   "img": "",
+   "strokes": []
+  }
+ ],
+ "quiz": {
+  "idx": 0,
+  "revealed": false,
+  "hintShown": false,
+  "timer": 30,
+  "timerLeft": 30,
+  "team1": 0,
+  "team2": 0,
+  "questions": [
+   {
+    "q": "ما عاصمة اليمن؟",
+    "opts": [
+     "صنعاء",
+     "عدن",
+     "تعز",
+     "الحديدة"
+    ],
+    "correct": 0,
+    "hint": "مدينة جبلية قديمة",
+    "points": 10
+   }
+  ]
+ },
+ "video": {
+  "name": "",
+  "playing": false,
+  "pos": 0,
+  "speed": 1.0,
+  "muted": false,
+  "loop": false
+ }
+}

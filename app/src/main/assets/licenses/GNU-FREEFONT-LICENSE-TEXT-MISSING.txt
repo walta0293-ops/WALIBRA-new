@@ -1,0 +1,26 @@
+MISSING LICENSE TEXT - FreeSerif.ttf and FreeMono.ttf (GNU FreeFont)
+
+What this project records (assets/fonts-manifest.json,
+assets/fonts-README.md, README-bundled-licenses.txt in this folder):
+- Files: assets/fonts/FreeSerif.ttf (3686360 bytes,
+  sha256 c57bf5de095af4e070c2acb5bce634316409ed4203b5098f4fdadb691dc7b3d2)
+  and assets/fonts/FreeMono.ttf (1126964 bytes,
+  sha256 9691040d4d89266db211cd9da1094cf1991beaaf5e01cc752bc1dab84d483534).
+- Source as recorded: "bundled in Typewriter Studio" (no URL recorded).
+- License as recorded: "GNU GPL v3 with font-embedding exception
+  (GNU FreeFont)"; the bundled summary says the exception permits using
+  the fonts inside applications and documents.
+
+What is MISSING: the full text of GPL v3 and of the font-embedding
+exception is not present anywhere in this project, and it is not
+reproduced here because this inventory only uses data already in the
+project and must not invent or paraphrase a license as if it were the
+license.
+
+Action for the owner before any public redistribution of these two
+fonts (or of an APK containing them): obtain the authentic GPL v3 +
+font-embedding exception text from the GNU FreeFont upstream (the same
+source the fonts came from), add it to this folder, and update
+ASSET-LICENSE-INVENTORY.txt and tools/verify_assets.py accordingly.
+Until then this gap is explicit, not hidden: verify_assets.py prints a
+WARNING naming both fonts on every full-pack verification.

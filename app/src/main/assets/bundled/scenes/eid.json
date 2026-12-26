@@ -1,0 +1,107 @@
+{
+ "bg": 4282058596,
+ "bgImg": "celebration_confetti.jpg",
+ "break": false,
+ "emergency": false,
+ "regions": [
+  {
+   "id": "bundled027",
+   "type": "text",
+   "x": 60,
+   "y": 320,
+   "w": 960,
+   "h": 380,
+   "z": 27,
+   "visible": true,
+   "text": "عيدكم مبارك",
+   "size": 128,
+   "color": 4294296898,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "ArefRuqaa-Regular.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled028",
+   "type": "text",
+   "x": 60,
+   "y": 820,
+   "w": 960,
+   "h": 320,
+   "z": 28,
+   "visible": true,
+   "text": "كل عام وأنتم بخير\nوعساكم من عواده",
+   "size": 72,
+   "color": 4294967295,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Cairo.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled029",
+   "type": "character",
+   "x": 340,
+   "y": 1240,
+   "w": 400,
+   "h": 400,
+   "z": 29,
+   "visible": true,
+   "text": "",
+   "size": 60,
+   "color": 4294967295,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Cairo.ttf",
+   "expr": "يضحك",
+   "img": "",
+   "strokes": []
+  }
+ ],
+ "quiz": {
+  "idx": 0,
+  "revealed": false,
+  "hintShown": false,
+  "timer": 30,
+  "timerLeft": 30,
+  "team1": 0,
+  "team2": 0,
+  "questions": [
+   {
+    "q": "ما عاصمة اليمن؟",
+    "opts": [
+     "صنعاء",
+     "عدن",
+     "تعز",
+     "الحديدة"
+    ],
+    "correct": 0,
+    "hint": "مدينة جبلية قديمة",
+    "points": 10
+   }
+  ]
+ },
+ "video": {
+  "name": "",
+  "playing": false,
+  "pos": 0,
+  "speed": 1.0,
+  "muted": false,
+  "loop": false
+ },
+ "fx": "effects/confetti.png",
+ "fxAt": 0
+}

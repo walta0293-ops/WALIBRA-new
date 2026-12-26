@@ -1,0 +1,105 @@
+{
+ "bg": 4278918970,
+ "bgImg": "stage_spotlights.jpg",
+ "break": false,
+ "emergency": false,
+ "regions": [
+  {
+   "id": "bundled005",
+   "type": "text",
+   "x": 60,
+   "y": 90,
+   "w": 960,
+   "h": 170,
+   "z": 5,
+   "visible": true,
+   "text": "ليلة الأسئلة",
+   "size": 92,
+   "color": 4294296898,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Changa.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled006",
+   "type": "quiz",
+   "x": 40,
+   "y": 300,
+   "w": 1000,
+   "h": 1180,
+   "z": 6,
+   "visible": true,
+   "text": "",
+   "size": 64,
+   "color": 4294967295,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Cairo.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  },
+  {
+   "id": "bundled007",
+   "type": "text",
+   "x": 60,
+   "y": 1560,
+   "w": 960,
+   "h": 220,
+   "z": 7,
+   "visible": true,
+   "text": "الإجابة الأسرع في التعليقات تفوز",
+   "size": 54,
+   "color": 4281908728,
+   "bg": 0,
+   "shape": "round",
+   "start": 0,
+   "end": 0,
+   "repeat": 0,
+   "font": "Cairo.ttf",
+   "expr": "سعيد",
+   "img": "",
+   "strokes": []
+  }
+ ],
+ "quiz": {
+  "idx": 0,
+  "revealed": false,
+  "hintShown": false,
+  "timer": 30,
+  "timerLeft": 30,
+  "team1": 0,
+  "team2": 0,
+  "questions": [
+   {
+    "q": "ما عاصمة اليمن؟",
+    "opts": [
+     "صنعاء",
+     "عدن",
+     "تعز",
+     "الحديدة"
+    ],
+    "correct": 0,
+    "hint": "مدينة جبلية قديمة",
+    "points": 10
+   }
+  ]
+ },
+ "video": {
+  "name": "",
+  "playing": false,
+  "pos": 0,
+  "speed": 1.0,
+  "muted": false,
+  "loop": false
+ }
+}

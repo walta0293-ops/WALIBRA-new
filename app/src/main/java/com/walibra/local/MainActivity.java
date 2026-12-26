@@ -8,6 +8,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.*;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
+import android.net.wifi.aware.WifiAwareManager;
+import android.content.pm.PackageManager;
 import android.os.*;
 import android.speech.tts.*;
 import java.text.SimpleDateFormat;
@@ -163,6 +165,47 @@ public class MainActivity extends Activity {
     // 7.0: أقسام «متقدم» المفتوحة حاليًا (تُطوى افتراضيًا، لا حذف).
     final Set<String> advancedOpen = new HashSet<>();
     LinearLayout advBox; Button advToggle;
+    // وضع فحص الاتصال قبل البث (منفصل، لا يغيّر ميزات البث)
+    final ConnectionCheck connCheck = new ConnectionCheck();
+    volatile boolean checkRunning = false;
+    TextView checkStatus; long checkLastPingMs = 0;
+    // تحسينات البث الـ12 + حل الاتصال
+    boolean nightMode=false, largeFont=false, volumeKeys=true;
+    long liveStartMs=0; int scenesSent=0, phrasesShown=0, emergencyCount=0;
+    final List<String> liveLog=new ArrayList<>();
+    void logLive(String e){ liveLog.add(new SimpleDateFormat("HH:mm:ss",Locale.US).format(new Date())+" "+e); if(liveLog.size()>200)liveLog.remove(0); }
+    // تحسينات 13-72
+    int themeIdx=0, avOffsetSec=0, stickerSize=190, segmentIdx=0, storyIdx=0;
+    boolean saverMode=false, vibrateOn=true, biggerButtons=false, autoFontOn=false, controlLocked=false;
+    long lastShowMs=System.currentTimeMillis(), lastBatteryWarnMs=0;
+    String lastShownText="", goalName=""; int goalDone=0, goalTarget=10;
+    final List<String> audienceQueue=new ArrayList<>(), moments=new ArrayList<>(), rttSamples=new ArrayList<>();
+    final Set<String> segmentsDone=new HashSet<>(); final Set<Integer> answeredQ=new HashSet<>();
+    final List<String> favorites=new ArrayList<>(), errorLog=new ArrayList<>();
+    boolean beginnerMode=true, senderAlert=true; long lastAutosaveMs=0; Object mediaSession=null;
+    void logError(String e){errorLog.add(new SimpleDateFormat("HH:mm:ss",Locale.US).format(new Date())+" "+e);if(errorLog.size()>100)errorLog.remove(0);}
+    int uiBg(){return nightMode?0xFF0B1526:MoreImprovements.THEMES[themeIdx][0];}
+    int uiSurface(){return nightMode?0xFF16263F:MoreImprovements.THEMES[themeIdx][1];}
+    int uiText(){return nightMode?0xFFF2F6FA:MoreImprovements.THEMES[themeIdx][2];}
+    int uiNavy(){return nightMode?0xFF9CC7FF:MoreImprovements.THEMES[themeIdx][3];}
+    float uiScale(){return BroadcastImprovements.fontScale(largeFont);}
+    void saveUiPrefs(){getPreferences(MODE_PRIVATE).edit().putBoolean("nightMode",nightMode).putBoolean("largeFont",largeFont).putBoolean("volumeKeys",volumeKeys)
+      .putInt("themeIdx",themeIdx).putInt("avOffsetSec",avOffsetSec).putBoolean("saverMode",saverMode)
+      .putBoolean("vibrateOn",vibrateOn).putBoolean("biggerButtons",biggerButtons).putBoolean("autoFontOn",autoFontOn).apply();}
+    void loadUiPrefs(){android.content.SharedPreferences pr=getPreferences(MODE_PRIVATE);
+      nightMode=pr.getBoolean("nightMode",false);largeFont=pr.getBoolean("largeFont",false);volumeKeys=pr.getBoolean("volumeKeys",true);
+      themeIdx=Math.max(0,Math.min(3,pr.getInt("themeIdx",0)));avOffsetSec=pr.getInt("avOffsetSec",0);
+      saverMode=pr.getBoolean("saverMode",false);vibrateOn=pr.getBoolean("vibrateOn",true);
+      biggerButtons=pr.getBoolean("biggerButtons",false);autoFontOn=pr.getBoolean("autoFontOn",false);
+      audienceQueue.addAll(MoreImprovements.parseLines(pr.getString("audienceQueue","")));
+      moments.addAll(MoreImprovements.parseLines(pr.getString("moments","")));
+      for(String x:pr.getString("segmentsDone","").split(","))if(!x.trim().isEmpty())segmentsDone.add(x.trim());
+      goalName=pr.getString("goalName","");goalDone=pr.getInt("goalDone",0);goalTarget=pr.getInt("goalTarget",10);
+      beginnerMode=pr.getBoolean("beginnerMode",true);senderAlert=pr.getBoolean("senderAlert",true);
+      favorites.addAll(MoreImprovements.parseLines(pr.getString("favorites","")));
+      // 28/58 استعادة آخر مشهد بعد إغلاق مفاجئ
+      try{String last=pr.getString("lastScene","");if(!last.isEmpty()){JSONObject ls=sanitizeScene(new JSONObject(last));if(ls!=null)scene=ls;}}catch(Exception e){}}
+
 
     static JSONObject defaultScene() {
         try {
@@ -230,7 +273,7 @@ public class MainActivity extends Activity {
                 refresh();
             }
         });
-        applyCapabilityProfile();
+        applyCapabilityProfile(); loadUiPrefs();
         showHome();
         scheduleTick(500);
     }
@@ -247,16 +290,23 @@ public class MainActivity extends Activity {
         endSession("رجوع للرئيسية");
         role = Role.NONE; immersive(false);
         ScrollView sv = new ScrollView(this);
-        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(UiSimplify.BG);
+        LinearLayout l = col(); l.setPadding(dp(20), dp(24), dp(20), dp(20)); l.setBackgroundColor(uiBg());
         l.addView(logoView());
-        l.addView(title("WALIBRA", 44, UiSimplify.NAVY));
+        l.addView(title("WALIBRA", 44, uiNavy()));
         l.addView(label("لوحة البث الصامت — دون وجه ودون صوتك الحقيقي، ودون نت بين الجهازين.", 18));
         l.addView(label(UiSimplify.stepsFor("home"), 16));
-        l.addView(bigBtn("جهاز مرسل — التحكم والكتابة", v -> startSender()));
-        l.addView(bigBtn("جهاز مستقبل — العرض النظيف للبث", v -> startReceiver()));
-        l.addView(bigBtn("جهاز واحد — مسرح وجدولة وتحكم عائم", v -> startSingle()));
-        l.addView(bigBtn("الإعدادات", v -> showSettings()));
-        addAdvancedTo(l, "home", () -> {
+        // شاشة أولى هادئة: زرّان كبيران فقط، وكل شيء آخر خلف «المزيد».
+        Button homeSender=bigBtn("جهاز مرسل — التحكم والكتابة", v -> startSender()); homeSender.setMinHeight(dp(84)); l.addView(homeSender);
+        Button homeReceiver=bigBtn("جهاز مستقبل — العرض النظيف للبث", v -> startReceiver()); homeReceiver.setMinHeight(dp(84)); l.addView(homeReceiver);
+        LinearLayout homeMore=col(); homeMore.setVisibility(View.GONE);
+        Button homeMoreBtn=bigBtn("المزيد", v -> homeMore.setVisibility(homeMore.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));
+        l.addView(homeMoreBtn); l.addView(homeMore);
+        homeMore.addView(bigBtn("تحسينات إضافية ١٣–٩٦ وعلاج الفشل", v -> showMoreImprovements()));
+        homeMore.addView(bigBtn("حل مشكلة الاتصال — خطوات وبدائل", v -> showConnectionDoctor()));
+        homeMore.addView(bigBtn("جهاز واحد — مسرح وجدولة وتحكم عائم", v -> startSingle()));
+        homeMore.addView(bigBtn("فحص الاتصال بين الجوالين قبل البث", v -> showConnectionCheck()));
+        homeMore.addView(bigBtn("الإعدادات", v -> showSettings()));
+        addAdvancedTo(homeMore, "home", () -> {
             panel.addView(bigBtn("افحص صوت بثك — مسارات أ–د وسجل توافق", v -> showSoundCheck()));
             panel.addView(bigBtn("المكتبة المدمجة داخل التطبيق (دون نت)", v -> showLibraryInfo()));
             panel.addView(label("تنبيه صادق: وصول الصوت الداخلي إلى جمهور تيك توك لا يُدّعى قبل إثباته على جهازك في «فحص الصوت».", 14));
@@ -269,76 +319,84 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(role == Role.RECEIVER && !receiverHasScene ? Color.WHITE : Color.BLACK);
         immersive(role == Role.RECEIVER);
         stage = new StageView(this);
-        root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
         videoView = new VideoView(this); videoView.setVisibility(View.GONE);
-        root.addView(videoView, new FrameLayout.LayoutParams(10, 10));
         status = new TextView(this); status.setTextColor(Color.WHITE);
         status.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
         status.setTextAlignment(View.TEXT_ALIGNMENT_CENTER); status.setGravity(Gravity.CENTER);
-        status.setBackgroundColor(0xAA14304F); status.setPadding(20, 10, 20, 10); status.setTextSize(15);
-        status.setLineSpacing(0, 1.15f);
-        if (!withPanel) {
-            FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-            root.addView(status, sp);
-        }
+        status.setBackgroundColor(0xAA14304F); status.setPadding(dp(10), dp(6), dp(10), dp(6));
+        status.setTextSize(14); status.setLineSpacing(0, 1.15f); status.setLetterSpacing(0f);
         // Transfer progress + clear retry, visible only when needed.
-        LinearLayout prog = col(); prog.setBackgroundColor(0xCC0B1F3A); prog.setPadding(24, 16, 24, 16);
-        progressLabel = new TextView(this); progressLabel.setTextColor(Color.WHITE); progressLabel.setTextSize(16);
+        LinearLayout prog = col(); prog.setBackgroundColor(0xCC0B1F3A);
+        prog.setPadding(dp(14), dp(10), dp(14), dp(10));
+        progressLabel = new TextView(this); progressLabel.setTextColor(Color.WHITE); progressLabel.setTextSize(15);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         retryBtn = bigBtn("حاول من جديد", v -> retryConnect());
         prog.addView(progressLabel); prog.addView(progressBar); prog.addView(retryBtn);
         prog.setVisibility(View.GONE); prog.setTag("walibraProgress");
-        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        pp.setMargins(24, 24, 24, 140);
-        root.addView(prog, pp);
-        if (withPanel) {
-            // شريط علوي واحد: الحالة + زر إرسال كبير + إزالة حمراء وحدها.
-            topBar = row(); topBar.setBackgroundColor(0xE614304F); topBar.setPadding(12, 8, 12, 8);
-            status.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 2));
+        if (!withPanel) {
+            // المستقبل: عرض نظيف ملء الشاشة، أبيض أولًا، والحالة شريط علوي رفيع.
+            root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
+            root.addView(videoView, new FrameLayout.LayoutParams(10, 10));
+            FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+            root.addView(status, sp);
+            FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+            pp.setMargins(dp(14), dp(14), dp(14), dp(14));
+            root.addView(prog, pp);
+            stage.setOnClickListener(v -> { if (!scene.optBoolean("lock"))
+                status.setVisibility(status.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE); });
+            stage.setOnLongClickListener(v -> {
+                if (scene.optBoolean("lock")) {
+                    try { scene.put("lock", false); } catch (Exception e) {}
+                    toast("فُتح قفل المستقبل بضغط مطوّل");
+                    refresh();
+                }
+                return true;
+            });
+        } else {
+            // المرسل: تدفق واحد هادئ لا تراكب فيه — شريط علوي، معاينة
+            // واسعة نظيفة، لوحة قسم واحد، تنقل سفلي ثابت من أربعة.
+            // لا شريط عائم يزاحم المحتوى ولا يقصّه.
+            LinearLayout shell = col();
+            shell.setBackgroundColor(uiBg());
+            root.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+            topBar = row(); topBar.setBackgroundColor(UiSimplify.NAVY);
+            topBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            status.setBackgroundColor(Color.TRANSPARENT);
+            status.setMaxLines(2); status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            status.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
             topBar.addView(status);
             Button sendTop = btn("عرض الآن", v -> { pushScene(); toast("أُرسل المشهد"); });
             sendTop.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
-            sendTop.setTextColor(Color.WHITE); sendTop.setTextSize(19);
+            sendTop.setTextColor(Color.WHITE);
+            sendTop.setLayoutParams(new LinearLayout.LayoutParams(dp(86), -2));
             topBar.addView(sendTop);
             Button removeTop = btn("إزالة", v -> showRemovalDialog());
             removeTop.setBackground(rounded(UiSimplify.REMOVE_RED, UiSimplify.REMOVE_RED));
-            removeTop.setTextColor(Color.WHITE); removeTop.setTextSize(19);
+            removeTop.setTextColor(Color.WHITE);
+            removeTop.setLayoutParams(new LinearLayout.LayoutParams(dp(76), -2));
             topBar.addView(removeTop);
-            root.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
-            // لوحة سفلية واحدة لكل قسم؛ المعاينة في المنتصف لا تختفي.
+            shell.addView(topBar);
+            FrameLayout stageWrap = new FrameLayout(this);
+            stageWrap.setBackgroundColor(0xFF0B1F3A);
+            stageWrap.addView(stage, new FrameLayout.LayoutParams(-1, -1));
+            stageWrap.addView(videoView, new FrameLayout.LayoutParams(10, 10));
+            FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+            pp.setMargins(dp(12), dp(12), dp(12), dp(12));
+            stageWrap.addView(prog, pp);
+            shell.addView(stageWrap, new LinearLayout.LayoutParams(-1, 0, 1.15f));
             ScrollView sv = new ScrollView(this); panelScroll = sv;
-            panel = col(); panel.setBackgroundColor(UiSimplify.BG); panel.setPadding(28, 20, 28, 28);
+            panel = col(); panel.setBackgroundColor(uiBg());
+            panel.setPadding(dp(14), dp(10), dp(14), dp(14));
             sv.addView(panel);
-            int screenH = getResources().getDisplayMetrics().heightPixels;
-            FrameLayout.LayoutParams svp = new FrameLayout.LayoutParams(-1, (int) (screenH * 0.52f), Gravity.BOTTOM);
-            svp.bottomMargin = 272; // فوق الأزرار العائمة والتنقل السفلي
-            root.addView(sv, svp);
-            floatBtn = btn("إظهار / إخفاء التحكم", v -> {
-                boolean show = sv.getVisibility() != View.VISIBLE;
-                sv.setVisibility(show ? View.VISIBLE : View.GONE);
-                if (quickBar != null) quickBar.setVisibility(show ? View.VISIBLE : View.GONE);
-                if (bottomNav != null) bottomNav.setVisibility(show ? View.VISIBLE : View.GONE);
-            });
-            FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-            fp.topMargin = 150; fp.rightMargin = 12; fp.leftMargin = 12;
-            root.addView(floatBtn, fp);
-            // أزرار عائمة سريعة فوق أي قسم.
-            quickBar = row();
-            quickBar.setBackgroundColor(0xCC14304F);
-            quickBar.addView(btn("ترحيب", v -> speakMode("أهلًا وسهلًا بكم في بثّنا الصامت", true, false)));
-            quickBar.addView(btn("شكر", v -> speakMode("شكرًا لدعمكم وتفاعلكم", true, false)));
-            quickBar.addView(btn("استراحة", v -> toggleGate("break")));
-            quickBar.addView(btn("ختام", v -> speakMode("إلى اللقاء في بث قادم بإذن الله", true, false)));
-            quickBar.addView(btn("طوارئ", v -> toggleGate("emergency")));
-            FrameLayout.LayoutParams qp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-            qp.bottomMargin = 136;
-            root.addView(quickBar, qp);
-            // أزرار سفلية ثابتة: التجهيز، نصوص، فيديو وصوت، صور، المزيد.
-            bottomNav = row(); bottomNav.setBackgroundColor(UiSimplify.NAVY); bottomNav.setPadding(8, 8, 8, 8);
-            root.addView(bottomNav, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            shell.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
+            bottomNav = row(); bottomNav.setBackgroundColor(UiSimplify.NAVY);
+            bottomNav.setPadding(dp(6), dp(6), dp(6), dp(6));
+            shell.addView(bottomNav);
             buildBottomNav();
-            prepareBar = col(); prepareBar.setBackgroundColor(0xE614304F); prepareBar.setPadding(18,14,18,14);
+            prepareBar = col(); prepareBar.setBackgroundColor(UiSimplify.NAVY);
+            prepareBar.setPadding(dp(12), dp(10), dp(12), dp(10));
             TextView prepLabel = label("١ اسحب العنصر  ٢ اقرص بإصبعين للحجم  ٣ أرسل", 15);
             prepLabel.setTextColor(Color.WHITE);
             prepareBar.addView(prepLabel);
@@ -352,27 +410,38 @@ public class MainActivity extends Activity {
             pr2.addView(btn("تصغير", v -> resizeSelected(-40)));
             prepareBar.addView(pr2);
             prepareBar.setVisibility(View.GONE);
-            FrameLayout.LayoutParams pbp = new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
-            root.addView(prepareBar, pbp);
+            shell.addView(prepareBar);
+            // زر إظهار التحكم يظهر فقط عند إخفائه، فلا يزاحم الشاشة عادة.
+            floatBtn = btn("إظهار / إخفاء التحكم", v -> setControlVisible(true));
+            floatBtn.setText("إظهار التحكم");
+            floatBtn.setVisibility(View.GONE);
+            FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            fp.setMargins(dp(12), dp(12), dp(12), dp(12));
+            root.addView(floatBtn, fp);
+            quickBar = null; // العبارات السريعة داخل اللوحة، لا شريط عائم
             buildPanel();
-        } else {
-            stage.setOnClickListener(v -> { if (!scene.optBoolean("lock"))
-                status.setVisibility(status.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE); });
-            stage.setOnLongClickListener(v -> {
-                if (scene.optBoolean("lock")) {
-                    try { scene.put("lock", false); } catch (Exception e) {}
-                    toast("فُتح قفل المستقبل بضغط مطوّل");
-                    refresh();
-                }
-                return true;
-            });
         }
         if (role == Role.RECEIVER && !receiverHasScene) status.setVisibility(View.GONE);
         setContentView(root);
         refresh();
     }
+    /** إخفاء/إظهار لوحة التحكم والتنقل معًا لمعاينة أوسع، دون حذف شيء. */
+    void setControlVisible(boolean show) {
+        if (panelScroll != null) panelScroll.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (bottomNav != null) bottomNav.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (floatBtn != null) floatBtn.setVisibility(show ? View.GONE : View.VISIBLE);
+    }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        // اختصارات أزرار حجم الصوت: رفع=التالي/إظهار، خفض=طوارئ/إخفاء.
+        if (volumeKeys && (role == Role.SENDER || role == Role.SINGLE)
+                && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            String act = BroadcastImprovements.volumeAction(keyCode == KeyEvent.KEYCODE_VOLUME_UP, scene.optBoolean("emergency"));
+            if (act.equals("next")) { playlistNext(); toast("زر الصوت: المشهد التالي"); }
+            else if (act.equals("emergency")) { toggleGate("emergency"); }
+            else if (act.equals("show")) { toggleGate("emergency"); }
+            return true;
+        }
         if (role == Role.SENDER || role == Role.SINGLE) {
             switch (keyCode) {
                 case KeyEvent.KEYCODE_SPACE: pushScene(); return true;
@@ -388,18 +457,19 @@ public class MainActivity extends Activity {
     }
 
     // ---------- small UI helpers ----------
+    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
     LinearLayout col() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); l.setLayoutDirection(View.LAYOUT_DIRECTION_RTL); return l; }
     LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); l.setLayoutDirection(View.LAYOUT_DIRECTION_RTL); return l; }
-    TextView title(String t, int sp, int c) { TextView v = new TextView(this); v.setText(UiSimplify.bidiIsolate(t)); v.setTextSize(sp); v.setTextColor(c); v.setGravity(Gravity.CENTER); v.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL); v.setTextAlignment(View.TEXT_ALIGNMENT_CENTER); return v; }
+    TextView title(String t, int sp, int c) { TextView v = new TextView(this); v.setText(UiSimplify.bidiIsolate(t)); v.setTextSize(sp*uiScale()); v.setTextColor(c); v.setGravity(Gravity.CENTER); v.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL); v.setTextAlignment(View.TEXT_ALIGNMENT_CENTER); return v; }
     TextView label(String t, int sp) {
         TextView v = new TextView(this); v.setText(UiSimplify.bidiIsolate(t)); v.setTextSize(sp);
         v.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
         v.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START); v.setGravity(Gravity.START);
-        v.setTextColor(UiSimplify.TEXT); v.setPadding(8, 12, 8, 8);
+        v.setTextColor(uiText()); v.setPadding(dp(4), dp(6), dp(4), dp(4)); v.setLetterSpacing(0f);
         v.setLineSpacing(0, 1.2f); // عربي مشكّل قطعة واحدة، بلا قصّ
         return v;
     }
-    TextView head(String t) { TextView v = label(t, 20); v.setTextColor(UiSimplify.NAVY); v.setTypeface(Typeface.DEFAULT_BOLD); return v; }
+    TextView head(String t) { TextView v = label(t, 20); v.setTextColor(uiNavy()); v.setTypeface(Typeface.DEFAULT_BOLD); return v; }
     GradientDrawable rounded(int fill, int stroke) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(fill); d.setCornerRadius(28f); d.setStroke(3, stroke);
@@ -414,28 +484,34 @@ public class MainActivity extends Activity {
         b.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
         b.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
         b.setTag(t);
-        b.setTextSize(buttonSizes.getOrDefault(t, big ? 18 : 16));
+        int wantSp = Math.round(buttonSizes.getOrDefault(t, big ? MoreImprovements.bigButtonSp(biggerButtons) : 16)*uiScale());
+        b.setTextSize(wantSp);
+        // خط يتقلص بذكاء حتى تتسع الكلمة كاملة: لا قطع حرف ولا كلمة.
+        b.setAutoSizeTextTypeUniformWithConfiguration(11, Math.max(12, wantSp), 1,
+                android.util.TypedValue.COMPLEX_UNIT_SP);
+        b.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+        b.setLetterSpacing(0f);
         b.setAllCaps(false); b.setSingleLine(false); b.setEllipsize(null);
-        b.setGravity(Gravity.CENTER); b.setPadding(20, 16, 20, 16);
+        b.setGravity(Gravity.CENTER); b.setPadding(dp(8), dp(8), dp(8), dp(8));
         b.setLineSpacing(0, 1.15f);
         if (big) { b.setBackground(rounded(UiSimplify.NAVY, UiSimplify.NAVY)); b.setTextColor(Color.WHITE); }
-        else { b.setBackground(rounded(UiSimplify.SURFACE, UiSimplify.BORDER)); b.setTextColor(UiSimplify.NAVY); }
+        else { b.setBackground(rounded(uiSurface(), UiSimplify.BORDER)); b.setTextColor(uiNavy()); }
         if (hiddenButtons.contains(t)) b.setVisibility(View.GONE);
-        b.setMinHeight(big ? 144 : 120); b.setOnClickListener(c);
+        b.setMinHeight(dp(big ? 58 : 52)); b.setMinWidth(0); b.setMinimumWidth(0); b.setOnClickListener(c);
         LinearLayout.LayoutParams p = big ? new LinearLayout.LayoutParams(-1, -2)
                 : new LinearLayout.LayoutParams(0, -2, 1);
-        p.setMargins(6, 6, 6, 6); b.setLayoutParams(p);
+        p.setMargins(dp(4), dp(4), dp(4), dp(4)); b.setLayoutParams(p);
         return b;
     }
     Button bigBtn(String t, View.OnClickListener c) { return makeBtn(t, c, true); }
     Button btn(String t, View.OnClickListener c) { return makeBtn(t, c, false); }
     EditText input(String hint, String val) {
-        EditText e = new EditText(this); e.setHint(hint); e.setText(val); e.setTextSize(16);
+        EditText e = new EditText(this); e.setHint(hint); e.setText(val); e.setTextSize(16*uiScale());
         e.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
         e.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START); e.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        e.setTextColor(UiSimplify.TEXT); e.setPadding(24, 18, 24, 18);
-        e.setBackground(rounded(UiSimplify.SURFACE, UiSimplify.BORDER));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(8, 6, 8, 6); e.setLayoutParams(p);
+        e.setTextColor(uiText()); e.setPadding(dp(12), dp(10), dp(12), dp(10)); e.setLetterSpacing(0f);
+        e.setBackground(rounded(uiSurface(), UiSimplify.BORDER));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(dp(4), dp(4), dp(4), dp(4)); e.setLayoutParams(p);
         return e;
     }
     // ---- «متقدم» قابل للطي/الفتح: يخفي ولا يحذف أي ميزة ----
@@ -514,6 +590,123 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    // ---------- تحسينات البث الـ12 وحل الاتصال ----------
+    void showBroadcastImprovements(){
+        String[] items={"١ شاشة أولى هادئة بزرين","٢ معاينة حية بالسحب والقرص","٣ زر طوارئ يخفي كل شيء",
+        "٤ عبارات بث جاهزة بضغطة","٥ صوت اصطناعي: أصوات وسرعة وطبقة","٦ خلفيات متحركة هادئة",
+        "٧ شريط أخبار متحرك","٨ عدّ تنازلي وقرعة واستطلاع","٩ مشاهد محفوظة بضغطة",
+        "١٠ أزرار حجم الصوت للتحكم","١١ وضع ليلي وخط أكبر","١٢ تقرير بعد البث"};
+        new AlertDialog.Builder(this).setTitle("تحسينات البث — اختر").setItems(items,(d,w)->{
+            switch(w){
+                case 0: showHome(); break;
+                case 1: if(role==Role.NONE){toast("ادخل كمرسل أولًا ثم جهّز بالسحب والقرص");} else setPrepareMode(true); break;
+                case 2: toggleGate("emergency"); break;
+                case 3: showQuickPhrases(); break;
+                case 4: showVoiceControls(); break;
+                case 5: showCalmBackgrounds(); break;
+                case 6: showNewsTicker(); break;
+                case 7: showCountdownRafflePoll(); break;
+                case 8: showSavedScenes(); break;
+                case 9: volumeKeys=!volumeKeys; saveUiPrefs(); toast(volumeKeys?"مفعّلة: رفع الصوت التالي، خفضه طوارئ":"موقفة"); break;
+                case 10: showNightFont(); break;
+                case 11: showBroadcastReport(); break;
+            }}).setNegativeButton("إغلاق",null).show();
+    }
+    void showQuickPhrases(){
+        new AlertDialog.Builder(this).setTitle("عبارات بث جاهزة — ضغطة تعرض وتنطق بحسب مسار الصوت")
+        .setItems(BroadcastImprovements.PHRASE_LABELS,(d,w)->speakMode(BroadcastImprovements.PHRASES[w],true,true))
+        .setNegativeButton("إغلاق",null).show();
+    }
+    void showVoiceControls(){
+        String[] items={"تغيير الصوت العربي (من أصوات الجهاز)","سرعة النطق: "+String.format(Locale.US,"%.2f",ttsRate),
+        "طبقة الصوت: "+String.format(Locale.US,"%.2f",ttsPitch),"جرّب الصوت الآن"};
+        new AlertDialog.Builder(this).setTitle("الصوت الاصطناعي — الأصوات المتاحة من جهازك فقط")
+        .setItems(items,(d,w)->{
+            if(w==0)cycleVoice();
+            else if(w==1){ttsRate=BroadcastImprovements.clampRate(ttsRate>=1.6f?0.7f:ttsRate+0.15f);toast("سرعة النطق "+ttsRate);showVoiceControls();}
+            else if(w==2){ttsPitch=BroadcastImprovements.clampPitch(ttsPitch>=1.5f?0.7f:ttsPitch+0.2f);toast("طبقة الصوت "+ttsPitch);showVoiceControls();}
+            else speakMode("أهلًا بكم في بثّنا الصامت",true,true);
+        }).setNegativeButton("إغلاق",null).show();
+    }
+    void showCalmBackgrounds(){
+        new AlertDialog.Builder(this).setTitle("خلفيات متحركة هادئة لا تشتت المشاهد")
+        .setItems(BroadcastImprovements.CALM_BG_LABELS,(d,w)->{
+            try{scene.put("bgAnim",BroadcastImprovements.CALM_BG_MODES[w]);}catch(Exception e){}
+            toast("الخلفية: "+BroadcastImprovements.CALM_BG_LABELS[w]); refresh(); pushScene();
+        }).setNegativeButton("إغلاق",null).show();
+    }
+    void showNewsTicker(){
+        EditText in=input("نص شريط الأخبار", textInput==null?"":textInput.getText().toString());
+        new AlertDialog.Builder(this).setTitle("شريط أخبار متحرك أسفل الشاشة").setView(in)
+        .setPositiveButton("اعرض الشريط",(d,w)->{
+            try{JSONObject r=region("ticker",0,1680,1080,170,BroadcastImprovements.tickerText(in.getText().toString()),56);
+            r.put("bg",0xFF14304F); regions().put(r);}catch(Exception e){}
+            logLive("عُرض شريط أخبار"); refresh(); pushScene();
+        }).setNegativeButton("إلغاء",null).show();
+    }
+    void showCountdownRafflePoll(){
+        String[] items={"عدّ تنازلي ٣٠ ثانية","عدّ تنازلي ٦٠ ثانية","قرعة من أسماء في صندوق النص","استطلاع: نعم +١","استطلاع: لا +١","تصفير الاستطلاع"};
+        new AlertDialog.Builder(this).setTitle("عدّ تنازلي وقرعة واستطلاع").setItems(items,(d,w)->{
+            if(w==0)startCountdown(30); else if(w==1)startCountdown(60);
+            else if(w==2){
+                List<String> names=BroadcastImprovements.raffleNames(textInput==null?"":textInput.getText().toString());
+                String win=BroadcastImprovements.rafflePick(names,System.nanoTime());
+                if(win.isEmpty())toast("اكتب أسماء مفصولة بفاصلة في صندوق النص أولًا");
+                else{try{JSONObject r=region("wheel",190,600,700,700,"🎉 "+win,72);regions().put(r);}catch(Exception e){}
+                logLive("قرعة: فاز "+win); refresh(); pushScene();}
+            } else if(w==3)votePoll(true); else if(w==4)votePoll(false);
+            else{try{scene.put("pollYes",0);scene.put("pollNo",0);}catch(Exception e){}refresh();pushScene();}
+        }).setNegativeButton("إغلاق",null).show();
+    }
+    void showNightFont(){
+        String[] items={nightMode?"إيقاف الوضع الليلي":"تفعيل الوضع الليلي",largeFont?"إيقاف الخط الأكبر":"تفعيل الخط الأكبر لضعاف النظر"};
+        new AlertDialog.Builder(this).setTitle("وضع ليلي وخط أكبر").setItems(items,(d,w)->{
+            if(w==0)nightMode=!nightMode; else largeFont=!largeFont; saveUiPrefs();
+            if(role==Role.NONE)showHome(); else if(panel!=null)buildPanel();
+        }).setNegativeButton("إغلاق",null).show();
+    }
+    void showBroadcastReport(){
+        String report=BroadcastImprovements.report(liveStartMs,System.currentTimeMillis(),liveLog,scenesSent,phrasesShown,emergencyCount,connected&&approved);
+        new AlertDialog.Builder(this).setTitle("تقرير بعد البث").setMessage(report)
+        .setPositiveButton("انسخ التقرير",(d,w)->{
+            ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("walibra-report",report)); toast("نُسخ التقرير");
+        }).setNegativeButton("إغلاق",null).show();
+    }
+    String connectionDiagnosis(){
+        String ip=localIp(); boolean hasIp=TransferEngine.isValidIpv4(ip);
+        StringBuilder b=new StringBuilder();
+        b.append("حالة هذا الجوال الآن:\n");
+        b.append("١ الدور: ").append(role==Role.SENDER?"مرسل":role==Role.RECEIVER?"مستقبل":role==Role.SINGLE?"جهاز واحد":"لم يُختر بعد").append("\n");
+        b.append("٢ عنوان الشبكة المحلية: ").append(hasIp?ip:"لا عنوان — السبب غالبًا: لا نقطة اتصال ولا واي فاي مشترك. الحل: فعّل نقطة اتصال أحد الجوالين وصِل الآخر بها.").append("\n");
+        b.append("٣ الربط بالجوال الآخر: ").append(connected&&approved?"متصل ومعتمد ✓":connected?"متصل بانتظار الاعتماد — وافق على المرسل":"غير متصل بعد").append("\n");
+        b.append("٤ Wi-Fi Aware في هذا الجهاز: ").append(wifiAwareAvailable()?"متوفر (فحص فعلي الآن)":"غير متوفر في هذا الجهاز (فحص فعلي الآن) — لا نعتمد عليه").append("\n");
+        b.append("٥ إعادة الربط: تلقائية عند الانقطاع، مع بحث أوسع عن المرسل كل ٣ محاولات، والمشهد يُرسل من جديد عند العودة.\n");
+        return b.toString();
+    }
+    void showConnectionDoctor(){
+        String msg=connectionDiagnosis()
+          +"\nالربط الصحيح خطوة خطوة:\n"
+          +"١ على جوال التحكم اختر «جهاز مرسل».\n"
+          +"٢ فعّل نقطة اتصال أحد الجوالين وصِل الآخر بها، أو صِلهما بالواي فاي نفسه.\n"
+          +"٣ على جوال العرض اختر «جهاز مستقبل»؛ سيبحث عن المرسل وحده.\n"
+          +"٤ أدخل الرمز الظاهر على المرسل أو امسح QR.\n"
+          +"٥ وافق على الربط في المرسل عند ظهور رقم التحقق.\n"
+          +"٦ شغّل «فحص الاتصال» ليثبت النتيجة بالأرقام الحقيقية.\n\n"
+          +"بدائل متاحة فعلًا: نقطة اتصال، واي فاي مشترك، Wi-Fi Direct من داخل التطبيق، QR، وإدخال العنوان يدويًا عند الحاجة.";
+        String[] acts={"فحص الاتصال الآن","Wi-Fi Direct: ابحث/أنشئ","امسح QR (على المستقبل)","حاول الربط من جديد","انسخ التشخيص"};
+        new AlertDialog.Builder(this).setTitle("حل مشكلة الاتصال").setMessage(msg)
+        .setItems(acts,(d,w)->{
+            if(w==0)showConnectionCheck();
+            else if(w==1){if(role==Role.RECEIVER)wifiDirectReceiver();else wifiDirectSender();}
+            else if(w==2){if(role==Role.RECEIVER)scanQr();else toast("مسح QR من جوال المستقبل");}
+            else if(w==3)retryConnect();
+            else{ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(ClipData.newPlainText("walibra-connection",msg));toast("نُسخ التشخيص");}
+        }).setNegativeButton("إغلاق",null).show();
+    }
+
     void buildBottomNav() {
         if (bottomNav == null) return;
         bottomNav.removeAllViews();
@@ -543,7 +736,11 @@ public class MainActivity extends Activity {
     void showSettings() {
         String[] opts = {"الأداء: " + perfMode, "مسار الصوت: " + soundPath,
                 "فحص الصوت", "المكتبة المدمجة", "سجل التراخيص",
-                oneHand ? "يد واحدة: مفعّلة" : "يد واحدة: موقفة"};
+                oneHand ? "يد واحدة: مفعّلة" : "يد واحدة: موقفة",
+                nightMode ? "الوضع الليلي: مفعّل" : "الوضع الليلي: موقف",
+                largeFont ? "الخط الأكبر: مفعّل" : "الخط الأكبر: موقف",
+                volumeKeys ? "أزرار حجم الصوت للتحكم: مفعّلة" : "أزرار حجم الصوت للتحكم: موقفة",
+                "تقرير بعد البث", "حل مشكلة الاتصال", "تحسينات إضافية ١٣–٩٦ وعلاج الفشل"};
         new AlertDialog.Builder(this).setTitle("الإعدادات").setItems(opts, (d, w) -> {
             switch (w) {
                 case 0: cyclePerf(null); break;
@@ -552,6 +749,12 @@ public class MainActivity extends Activity {
                 case 3: showLibraryInfo(); break;
                 case 4: showLicenses(); break;
                 case 5: oneHand = !oneHand; toast(oneHand ? "وضع اليد الواحدة مفعّل" : "أُوقف وضع اليد الواحدة"); break;
+                case 6: nightMode=!nightMode; saveUiPrefs(); if(role==Role.NONE)showHome(); else if(panel!=null)buildPanel(); break;
+                case 7: largeFont=!largeFont; saveUiPrefs(); if(role==Role.NONE)showHome(); else if(panel!=null)buildPanel(); break;
+                case 8: volumeKeys=!volumeKeys; saveUiPrefs(); toast(volumeKeys?"رفع الصوت: التالي، خفضه: طوارئ":"أُوقفت اختصارات أزرار الصوت"); break;
+                case 9: showBroadcastReport(); break;
+                case 10: showConnectionDoctor(); break;
+                case 11: showMoreImprovements(); break;
             }
         }).setNegativeButton("إغلاق", null).show();
     }
@@ -585,7 +788,7 @@ public class MainActivity extends Activity {
                 p.setColor(0xFF38BDF8); cv.drawPath(play, p);
             }
         };
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(380, 380);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(150), dp(150));
         lp.gravity = Gravity.CENTER_HORIZONTAL; lp.setMargins(8, 8, 8, 8);
         v.setLayoutParams(lp);
         return v;
@@ -602,53 +805,60 @@ public class MainActivity extends Activity {
         if (quizQ == null) quizQ = input("سؤال جديد", "");
         if (quizOpts == null) quizOpts = input("الخيارات مفصولة بـ | والأول هو الصحيح", "");
         if (assistInput == null) assistInput = input("تعليق مشاهد أو رد ملصوق من مساعد", "");
-        panel.setBackgroundColor(UiSimplify.BG);
+        panel.setBackgroundColor(uiBg());
         panel.addView(head(role == Role.SINGLE ? "جهاز واحد" : "لوحة المرسل"));
+        // إيتر المساعد الرسمي: الرئيسي المقدم أولًا في المرسل، دون حذف جيم أو أي ميزة.
+        Button etherBtn = bigBtn(EtherAssistant.TITLE, v -> showEtherAssistant());
+        etherBtn.setVisibility(View.VISIBLE);
+        etherBtn.setMinHeight(dp(68));
+        etherBtn.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+        etherBtn.setTextColor(Color.WHITE);
+        panel.addView(etherBtn);
         panel.addView(label(UiSimplify.stepsFor(controlSection), 16));
-        // الأقسام التسعة، كل قسم لحاله، بتسميات قصيرة.
-        List<String> keys = Arrays.asList(UiSimplify.SECTION_KEYS);
-        for (List<String> rowKeys : UiSimplify.chunk(keys, 5)) {
-            LinearLayout tr = row();
-            for (String key : rowKeys) {
-                boolean selTab = controlSection.equals(key);
-                Button tab = btn((selTab ? "● " : "") + UiSimplify.sectionLabel(key),
-                        v -> { controlSection = key; buildPanel(); });
-                if (selTab) {
-                    tab.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
-                    tab.setTextColor(Color.WHITE);
-                }
-                tr.addView(tab);
-            }
-            panel.addView(tr);
+        if (beginnerMode && !getPreferences(MODE_PRIVATE).getBoolean("explained_"+controlSection,false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("explained_"+controlSection,true).apply();
+            panel.addView(label("💡 "+MoreImprovements.sectionExplain(controlSection), 15));
         }
-        // الأساسي المشترك فقط: أرسل، جهّز، تراجع.
+        // شاشة هادئة: لا تبويبات تسعة مزدحمة. التنقل السفلي أربعة أقسام،
+        // وبقية الأقسام كلها داخل «المزيد» بأزرار عريضة (لا حذف لميزة).
         LinearLayout rcommon = row();
         rcommon.addView(btn("عرض الآن", v -> pushScene()));
         rcommon.addView(btn("تجهيز مثل المستقبل", v -> setPrepareMode(true)));
         rcommon.addView(btn("تراجع", v -> undoScene()));
         panel.addView(rcommon);
-        LinearLayout rshort = row();
-        rshort.addView(btn("عبارات", v -> showPhrases()));
-        rshort.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
-        rshort.addView(btn("سجل أخير", v -> showMsgLog()));
-        panel.addView(rshort);
+        LinearLayout rquick = row();
+        rquick.addView(btn("ترحيب", v -> speakMode("أهلًا وسهلًا بكم في بثّنا الصامت", true, false)));
+        rquick.addView(btn("استراحة", v -> toggleGate("break")));
+        Button emergencyBtn = btn("طوارئ", v -> toggleGate("emergency"));
+        emergencyBtn.setBackground(rounded(UiSimplify.REMOVE_RED, UiSimplify.REMOVE_RED));
+        emergencyBtn.setTextColor(Color.WHITE);
+        rquick.addView(emergencyBtn);
+        panel.addView(rquick);
         buildBottomNav();
 
         beginAdvanced(controlSection);
         if (controlSection.equals("prepare")) {
             if (role == Role.SENDER) {
-                panel.addView(qrView());
+                panel.addView(head("الربط بين الجهازين"));
                 long qrLeftMin = Math.max(0, UiSimplify.remainingMs(System.currentTimeMillis(), pairingExpiresAt) / 60000);
-                panel.addView(label("١ صِل الجهازين بشبكة واحدة  ٢ امسح QR أو أدخل الرمز: "
-                        + groupedCode(pairingCode) + "  ٣ وافق هنا عند ظهور رقم التحقق.\n"
-                        + "صلاحية الرمز وQR: " + qrLeftMin + " دقائق متبقية ثم يتجدد وحده "
+                panel.addView(label("١ صِل الجهازين بشبكة واحدة\n"
+                        + "٢ على المستقبل امسح QR أو أدخل الرمز: " + groupedCode(pairingCode) + "\n"
+                        + "٣ وافق هنا عند ظهور رقم التحقق", 16));
+                LinearLayout qrCard = col();
+                qrCard.setBackground(rounded(UiSimplify.SURFACE, UiSimplify.BORDER));
+                qrCard.setPadding(dp(10), dp(10), dp(10), dp(10));
+                qrCard.setGravity(Gravity.CENTER_HORIZONTAL);
+                qrCard.addView(qrView());
+                panel.addView(qrCard);
+                panel.addView(label("صلاحية الرمز وQR: " + qrLeftMin + " دقائق متبقية ثم يتجدد وحده "
                         + "(QR الممسوح يبقى مقبولًا دقيقتين بعد التجديد). "
-                        + "الاتصال مشفّر AES-GCM. العنوان اليدوي احتياط: " + localIp(), 15));
+                        + "الاتصال مشفّر AES-GCM. العنوان اليدوي احتياط: " + localIp(), 14));
             }
             if (role == Role.SINGLE) {
                 panel.addView(bigBtn("نافذة تحكم عائمة فوق التطبيقات", v -> requestOverlayOrFallback()));
                 panel.addView(label("عائم حقيقي فوق تيك توك بإذن أندرويد؛ عند الرفض يبقى زر «التحكم» داخل التطبيق.", 13));
             }
+            if (role == Role.SENDER) panel.addView(bigBtn("فحص الاتصال قبل البث — قياس وتقرير", v -> showConnectionCheck()));
             LinearLayout r1 = row();
             r1.addView(btn("عرض الآن", v -> pushScene()));
             r1.addView(btn("استراحة آمنة", v -> toggleGate("break")));
@@ -693,9 +903,11 @@ public class MainActivity extends Activity {
                 LinearLayout rn = row();
                 rn.addView(btn("السابقة", v -> { selected--; syncPanel(); }));
                 rn.addView(btn("التالية", v -> { selected++; syncPanel(); }));
-                rn.addView(btn("إظهار/إخفاء", v -> { JSONObject s = sel(); if (s != null) try { s.put("visible", !s.optBoolean("visible", true)); } catch (Exception e) {} refresh(); }));
-                rn.addView(btn("حذف", v -> deleteRegion()));
                 panel.addView(rn);
+                LinearLayout rn2 = row();
+                rn2.addView(btn("إظهار/إخفاء", v -> { JSONObject s = sel(); if (s != null) try { s.put("visible", !s.optBoolean("visible", true)); } catch (Exception e) {} refresh(); }));
+                rn2.addView(btn("حذف", v -> deleteRegion()));
+                panel.addView(rn2);
                 LinearLayout ra3 = row();
                 ra3.addView(btn("طبقة أعلى", v -> bumpZ(1)));
                 ra3.addView(btn("طبقة أسفل", v -> bumpZ(-1)));
@@ -731,9 +943,11 @@ public class MainActivity extends Activity {
                 LinearLayout rlay = row();
                 rlay.addView(btn("طبقة الخلفية", v -> toggleLayer("hideBg", "الخلفية")));
                 rlay.addView(btn("طبقة النص", v -> toggleLayer("hideText", "النص")));
-                rlay.addView(btn("طبقة الصورة", v -> toggleLayer("hideImage", "الصورة")));
-                rlay.addView(btn("طبقة الكود", v -> toggleLayer("hideCode", "الكود")));
                 panel.addView(rlay);
+                LinearLayout rlay2 = row();
+                rlay2.addView(btn("طبقة الصورة", v -> toggleLayer("hideImage", "الصورة")));
+                rlay2.addView(btn("طبقة الكود", v -> toggleLayer("hideCode", "الكود")));
+                panel.addView(rlay2);
                 panel.addView(label("الخط الزمني للمنطقة (ثوانٍ): ظهور، اختفاء (0=دائم)، تكرار كل (0=بلا)", 14));
                 LinearLayout rtl = row();
                 EditText tStart = input("ظهور", "0"), tEnd = input("اختفاء", "0"), tRep = input("تكرار", "0");
@@ -762,6 +976,7 @@ public class MainActivity extends Activity {
             rv.addView(btn("إعادة", v -> videoCmd("restart")));
             panel.addView(rv);
             panel.addView(label("فيديو حتى 120MB: أجزاء مع تأكيد وصول وشريط تقدم واستئناف، ولا يظهر قبل تجهيزه كاملًا.", 13));
+            panel.addView(bigBtn("الصوت وفحصه", v -> { controlSection = "audio"; buildPanel(); }));
             advancedPart(() -> {
                 LinearLayout rv2 = row();
                 rv2.addView(btn("+10 ثوانٍ", v -> videoCmd("fwd")));
@@ -843,7 +1058,45 @@ public class MainActivity extends Activity {
             });
         }
         if (controlSection.equals("more")) {
-            panel.addView(head("المزيد"));
+            panel.addView(head("مساعدك الرسمي"));
+            Button etherMore = bigBtn(EtherAssistant.TITLE, v -> showEtherAssistant());
+            etherMore.setVisibility(View.VISIBLE);
+            etherMore.setBackground(rounded(UiSimplify.GREEN, UiSimplify.GREEN));
+            etherMore.setTextColor(Color.WHITE);
+            panel.addView(etherMore);
+            panel.addView(head("تحسينات البث وحل الاتصال"));
+            panel.addView(bigBtn("تحسينات البث الـ12", v -> showBroadcastImprovements()));
+            panel.addView(bigBtn("تحسينات إضافية ١٣–٩٦ وعلاج الفشل", v -> showMoreImprovements()));
+            panel.addView(bigBtn("حل مشكلة الاتصال — خطوات وبدائل", v -> showConnectionDoctor()));
+            panel.addView(head("المزيد — كل الأقسام"));
+            // كل قسم لحاله بزر عريض كامل الكلمات، لا تبويبات ضيقة.
+            String[][] sectionBtns = {
+                {"prepare", "التجهيز والربط"}, {"text", "النصوص والخطوط"},
+                {"video", "الفيديو"}, {"audio", "الصوت وفحصه"},
+                {"image", "الصور والخلفيات"}, {"quiz", "الأسئلة والمسابقة"},
+                {"code", "الكود والمساعد"}, {"buttons", "الأزرار والمشاهد"}};
+            for (String[] sb : sectionBtns) {
+                String key = sb[0];
+                panel.addView(bigBtn(sb[1], v -> { controlSection = key; buildPanel(); }));
+            }
+            // أفكار من مشروع وليد الأول، بأزرار عريضة كاملة الكلمات.
+            panel.addView(head("من مشروعك الأول"));
+            panel.addView(bigBtn("تقسيم الشاشة — مناطق جاهزة", v -> showZoneLayouts()));
+            panel.addView(bigBtn("قوالب الاستوديو", v -> showStudioTemplates()));
+            panel.addView(bigBtn("بطاقات البث الجاهزة", v -> showLiveCards()));
+            panel.addView(bigBtn("ورقة الكتابة", v -> showPaperStyles()));
+            panel.addView(bigBtn("أمر عربي سريع", v -> showArabicCommand()));
+            panel.addView(head("أدوات سريعة"));
+            LinearLayout rqk = row();
+            rqk.addView(btn("شكر", v -> speakMode("شكرًا لدعمكم وتفاعلكم", true, false)));
+            rqk.addView(btn("ختام", v -> speakMode("إلى اللقاء في بث قادم بإذن الله", true, false)));
+            rqk.addView(btn("عبارات", v -> showPhrases()));
+            panel.addView(rqk);
+            LinearLayout rqk2 = row();
+            rqk2.addView(btn("سؤال تالٍ", v -> quizCmd("next")));
+            rqk2.addView(btn("سجل أخير", v -> showMsgLog()));
+            rqk2.addView(btn("إخفاء التحكم", v -> setControlVisible(false)));
+            panel.addView(rqk2);
             LinearLayout rx1 = row();
             rx1.addView(btn("عبارة جاهزة", v -> { String t = phrases.get((int)(System.currentTimeMillis()/1000) % phrases.size()); JSONObject s2 = sel(); if (s2 != null) try { s2.put("text", t.replace("{الاسم}", "صديقي").replace("{اليوم}", new java.text.SimpleDateFormat("EEEE", new Locale("ar")).format(new Date()))); } catch (Exception e) {} msgLog.add(t); refresh(); pushScene(); }));
             rx1.addView(btn("استطلاع", v -> { try { JSONObject r = region("poll", 60, 500, 960, 700, "استطلاع: نعم 0 — لا 0", 72); r.put("bg", 0xFF1E3A5F); regions().put(r); } catch (Exception e) {} refresh(); pushScene(); }));
@@ -923,9 +1176,11 @@ public class MainActivity extends Activity {
         rdel.addView(btn(touchLock ? "فتح قفل اللمس" : "قفل اللمس",
                 v -> { touchLock = !touchLock; toast(touchLock ? "قُفل اللمس الخاطئ في التجهيز" : "فُتح اللمس"); buildPanel(); }));
         rdel.addView(btn("كل العناصر المضافة — حذف أي عنصر", v -> showElementsDelete()));
-        rdel.addView(btn("حفظ المشهد", v -> saveSceneDialog()));
-        rdel.addView(btn("المشاهد المحفوظة", v -> showSavedScenes()));
         panel.addView(rdel);
+        LinearLayout rscene = row();
+        rscene.addView(btn("حفظ المشهد", v -> saveSceneDialog()));
+        rscene.addView(btn("المشاهد المحفوظة", v -> showSavedScenes()));
+        panel.addView(rscene);
         panel.addView(label("إزالة منفصلة — كل عنصر وحده:", 14));
         String[][] removals = {{"إزالة النص", "text"}, {"إزالة الفيديو", "video"}, {"إزالة الصورة", "image"},
                 {"إزالة الصوت", "audio"}, {"إزالة الإيموجي", "emoji"}, {"إزالة الكل", "all"}};
@@ -943,7 +1198,7 @@ public class MainActivity extends Activity {
         prepareMode = on;
         if (panelScroll != null) panelScroll.setVisibility(on ? View.GONE : View.VISIBLE);
         if (prepareBar != null) prepareBar.setVisibility(on ? View.VISIBLE : View.GONE);
-        if (floatBtn != null) floatBtn.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (floatBtn != null) floatBtn.setVisibility(View.GONE);
         if (topBar != null) topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         if (bottomNav != null) bottomNav.setVisibility(on ? View.GONE : View.VISIBLE);
         if (quickBar != null) quickBar.setVisibility(on ? View.GONE : View.VISIBLE);
@@ -967,7 +1222,14 @@ public class MainActivity extends Activity {
         return r.optString("type").equals("sticker") || r.optString("type").equals("emoji")
             || (!t.isEmpty() && t.codePointCount(0,t.length()) <= 4 && t.codePoints().anyMatch(c -> c >= 0x1F000 || (c>=0x2600 && c<=0x27BF)));
     }
-    void removeKind(String kind) {
+    void removeKind(String kind) { removeKind(kind,false); }
+    void removeKind(String kind, boolean confirmed) {
+        if (!confirmed && (kind.equals("all") || kind.equals("video") || kind.equals("image"))) {
+            new AlertDialog.Builder(this).setTitle("تأكيد إزالة")
+                .setMessage("ستزيل: " + kind + ". يمكنك التراجع بعدها من «إلغاء آخر إجراء».")
+                .setPositiveButton("نعم، أزل", (d,w)->removeKind(kind,true))
+                .setNegativeButton("لا، أبقِ", null).show(); return; }
+        undoStack.add(scene.toString());
         try {
             if (kind.equals("audio") || kind.equals("all")) {
                 stopMusic(false); if (ambient != null) { try{ambient.stop();}catch(Exception e){} }
@@ -996,7 +1258,7 @@ public class MainActivity extends Activity {
             if (kind.equals("all")) { scene.put("effect",""); scene.put("break",false); scene.put("emergency",false); }
             selected = 0;
         } catch(Exception e){}
-        refresh(); pushScene(); toast("أُزيل: " + kind);
+        refresh(); pushScene(); toast("أُزيل: " + kind + " — التراجع من تحسين ٧٤");
         if (panel != null && !prepareMode) buildPanel();
     }
     void showElementsDelete() {
@@ -1265,7 +1527,9 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {}
             }
         };
-        v.setLayoutParams(new LinearLayout.LayoutParams(640,640));
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(dp(200), dp(200));
+        qlp.gravity = Gravity.CENTER_HORIZONTAL; qlp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        v.setLayoutParams(qlp);
         return v;
     }
     SeekBar seek(LinearLayout parent, String label, int max, java.util.function.IntConsumer c) {
@@ -1283,6 +1547,8 @@ public class MainActivity extends Activity {
     /** طوارئ/استراحة: إخفاء وإيقاف فعلي لكل الوسائط هنا وعلى المستقبل (عبر المشهد). */
     void toggleGate(String k) {
         boolean on = !scene.optBoolean(k);
+        if (on && k.equals("emergency")) { emergencyCount++; logLive("طوارئ: أُخفي كل شيء فورًا"); }
+        if (!on && k.equals("emergency")) logLive("عاد العرض بعد الطوارئ");
         putScene(k, on);
         if (on) { // أوقف صوت المستقبل صراحة أيضًا، لا المشهد وحده
             sendJson(msg("sound", ""));
@@ -1529,6 +1795,123 @@ public class MainActivity extends Activity {
         syncPanel(); pushScene();
     }
 
+    // ---------- أفكار المشروع الأول ----------
+    void showZoneLayouts() {
+        new AlertDialog.Builder(this).setTitle("تقسيم الشاشة — اختر تقسيمًا")
+                .setItems(OldProjectIdeas.LAYOUT_NAMES,
+                        (d, w) -> applyZoneLayout(OldProjectIdeas.LAYOUT_IDS[w]))
+                .setNegativeButton("إلغاء", null).show();
+    }
+    void applyZoneLayout(String id) {
+        try {
+            JSONArray r = new JSONArray();
+            Object[][] zones = OldProjectIdeas.layoutZones(id);
+            for (int i = 0; i < zones.length; i++) {
+                int[] rect = OldProjectIdeas.zoneRect(zones[i], STAGE_W, STAGE_H);
+                String type = (String) zones[i][1];
+                String label = type.equals("image") ? "اختر صورة — " + zones[i][0]
+                        : type.equals("ticker") ? "شريط: اكتب خبرك هنا"
+                        : (String) zones[i][0];
+                JSONObject z = region(type, rect[0], rect[1], rect[2], rect[3], label,
+                        type.equals("ticker") ? 56 : 72);
+                z.put("z", i);
+                r.put(z);
+            }
+            scene.put("regions", r); selected = 0;
+            scene.put("transitionAt", System.currentTimeMillis());
+            sceneStartMs = System.currentTimeMillis();
+            toast("طُبّق تقسيم الشاشة: " + zones.length + " مناطق");
+        } catch (Exception e) {}
+        syncPanel(); pushScene();
+    }
+    void showStudioTemplates() {
+        String[] names = new String[OldProjectIdeas.STUDIO_TEMPLATES.length];
+        for (int i = 0; i < names.length; i++) names[i] = (String) OldProjectIdeas.STUDIO_TEMPLATES[i][0];
+        new AlertDialog.Builder(this).setTitle("قوالب الاستوديو")
+                .setItems(names, (d, w) -> {
+                    Object[] t = OldProjectIdeas.STUDIO_TEMPLATES[w];
+                    applyCardScene((String) t[1], (String) t[2], (Integer) t[3]);
+                }).setNegativeButton("إلغاء", null).show();
+    }
+    void showLiveCards() {
+        String[] names = new String[OldProjectIdeas.LIVE_CARDS.length];
+        for (int i = 0; i < names.length; i++) names[i] = OldProjectIdeas.LIVE_CARDS[i][0];
+        new AlertDialog.Builder(this).setTitle("بطاقات البث الجاهزة")
+                .setItems(names, (d, w) -> {
+                    String[] c = OldProjectIdeas.LIVE_CARDS[w];
+                    Object[] mood = OldProjectIdeas.moodForText(c[1] + " " + c[2]);
+                    applyCardScene(c[1], c[2], mood != null ? (Integer) mood[1] : NAVY);
+                }).setNegativeButton("إلغاء", null).show();
+    }
+    void applyCardScene(String title, String subtitle, int bg) {
+        try {
+            scene.put("bg", bg); scene.put("bgImg", "");
+            JSONArray r = new JSONArray();
+            JSONObject a = region("text", 60, 620, 960, 420, title, 110); a.put("z", 0);
+            JSONObject b = region("text", 60, 1120, 960, 300, subtitle, 68); b.put("z", 1);
+            r.put(a); r.put(b);
+            scene.put("regions", r); selected = 0;
+            scene.put("transitionAt", System.currentTimeMillis());
+            sceneStartMs = System.currentTimeMillis();
+        } catch (Exception e) {}
+        syncPanel(); pushScene();
+    }
+    void showPaperStyles() {
+        String[] names = new String[OldProjectIdeas.PAPER_STYLES.length];
+        for (int i = 0; i < names.length; i++) names[i] = (String) OldProjectIdeas.PAPER_STYLES[i][0];
+        new AlertDialog.Builder(this).setTitle("ورقة الكتابة — تظهر كتابتك كآلة كاتبة")
+                .setItems(names, (d, w) -> {
+                    Object[] p = OldProjectIdeas.PAPER_STYLES[w];
+                    try {
+                        scene.put("bg", (Integer) p[1]); scene.put("bgImg", "");
+                        JSONObject s = sel();
+                        if (s == null || !s.optString("type").equals("text")) {
+                            JSONObject r = region("text", 90, 500, 900, 900,
+                                    textInput.getText().toString().isEmpty()
+                                            ? "اكتب خاطرتك هنا" : textInput.getText().toString(), 76);
+                            regions().put(r); selected = regions().length() - 1; s = r;
+                        }
+                        s.put("color", (Integer) p[2]);
+                        s.put("anim", "typewriter");
+                        s.put("animAt", System.currentTimeMillis());
+                        toast("ورقة: " + p[0]);
+                    } catch (Exception e) {}
+                    playAssetSound("typewriter.wav", false, true);
+                    syncPanel(); pushScene();
+                }).setNegativeButton("إلغاء", null).show();
+    }
+    void showArabicCommand() {
+        EditText in = input("مثال: اخف العرض، التالي، ارفع الصوت", "");
+        new AlertDialog.Builder(this).setTitle("أمر عربي سريع").setView(in)
+                .setPositiveButton("نفّذ", (d, w) -> executeArabicCommand(in.getText().toString()))
+                .setNegativeButton("إلغاء", null).show();
+    }
+    void executeArabicCommand(String raw) {
+        String cmd = OldProjectIdeas.parseCommand(raw);
+        switch (cmd) {
+            case "emergency": if (!scene.optBoolean("emergency")) toggleGate("emergency"); break;
+            case "break": if (!scene.optBoolean("break")) toggleGate("break"); break;
+            case "resume":
+                if (scene.optBoolean("emergency")) toggleGate("emergency");
+                if (scene.optBoolean("break")) toggleGate("break");
+                break;
+            case "mute": musicVolume = 0f; toast("كُتم الصوت"); break;
+            case "volume-up": musicVolume = Math.min(1f, musicVolume + 0.25f);
+                toast("مستوى الصوت: " + Math.round(musicVolume * 100) + "%"); break;
+            case "volume-down": musicVolume = Math.max(0f, musicVolume - 0.25f);
+                toast("مستوى الصوت: " + Math.round(musicVolume * 100) + "%"); break;
+            case "quiz-next": quizCmd("next"); break;
+            case "quiz-reveal": quizCmd("reveal"); break;
+            case "restart": pushScene(); toast("أُعيد إرسال المشهد من البداية"); break;
+            case "welcome": speakMode("أهلًا وسهلًا بكم في بثّنا الصامت", true, false); break;
+            case "thanks": speakMode("شكرًا لدعمكم وتفاعلكم", true, false); break;
+            case "farewell": speakMode("إلى اللقاء في بث قادم بإذن الله", true, false); break;
+            case "stats": toast("عناصر المشهد: " + regions().length()); break;
+            default: toast("لم أفهم الأمر. جرّب: اخف العرض، التالي، ارفع الصوت"); break;
+        }
+        try { if (music != null) music.setVolume(musicVolume, musicVolume); } catch (Exception e) {}
+    }
+
     // ---------- quiz ----------
     JSONObject quiz() { JSONObject q = scene.optJSONObject("quiz"); return q == null ? new JSONObject() : q; }
     void addQuestion() {
@@ -1698,18 +2081,18 @@ public class MainActivity extends Activity {
     void speak(String t) { speakMode(t, true, true); }
     void speakMode(String t, boolean display, boolean speakIt) {
         if (t == null || t.trim().isEmpty()) { toast("اكتب نصًا أولًا"); return; }
-        String text = expandVars(t);
+        String text = expandVars(t); String speech = MoreImprovements.speechPauses(MoreImprovements.numberWords(text)); lastShownText=text; lastShowMs=System.currentTimeMillis();
         if (display) {
             JSONObject s2 = sel();
             if (s2 != null) try { s2.put("text", text); } catch (Exception e) {}
             try { scene.put("speakText", text); } catch (Exception e) {}
-            msgLog.add("🖥 " + text);
+            msgLog.add("🖥 " + text); phrasesShown++; logLive("عُرضت عبارة: "+text);
             refresh(); pushScene();
         }
         if (!speakIt) return;
         if (!soundAllowedNow()) { toast(mediaGated() ? "الطوارئ/الاستراحة توقف الصوت" : "المسار د صامت بصري: النص يظهر بلا أي صوت — غيّر مسار الصوت إن أردت نطقًا"); return; }
-        speakLocal(text);
-        JSONObject m = msg("speak", text);
+        speakLocal(speech);
+        JSONObject m = msg("speak", speech);
         try { m.put("rate", ttsRate); m.put("pitch", ttsPitch); } catch (Exception e) {}
         sendJson(m);
     }
@@ -3013,16 +3396,12 @@ public class MainActivity extends Activity {
         if (overlayView != null || !canOverlay()) return;
         try {
             overlayWm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            LinearLayout box = col(); box.setBackgroundColor(0xE614304F); box.setPadding(16, 16, 16, 16);
+            LinearLayout box = col(); box.setBackgroundColor(0xE614304F); box.setPadding(dp(10), dp(10), dp(10), dp(10));
             TextView drag = label("⠿ WALIBRA — اسحبني", 15); drag.setTextColor(Color.WHITE);
             box.addView(drag);
             Button ctl = btn("التحكم", v -> {
-                if (panelScroll != null) {
-                    boolean show = panelScroll.getVisibility() != View.VISIBLE;
-                    panelScroll.setVisibility(show ? View.VISIBLE : View.GONE);
-                    if (quickBar != null) quickBar.setVisibility(show ? View.VISIBLE : View.GONE);
-                    if (bottomNav != null) bottomNav.setVisibility(show ? View.VISIBLE : View.GONE);
-                }
+                boolean show = panelScroll == null || panelScroll.getVisibility() != View.VISIBLE;
+                setControlVisible(show);
             });
             ctl.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
             box.addView(ctl);
@@ -3065,6 +3444,63 @@ public class MainActivity extends Activity {
         if (overlayView != null && overlayWm != null)
             try { overlayWm.removeView(overlayView); } catch (Exception e) {}
         overlayView = null;
+    }
+
+    boolean wifiAwareAvailable() {
+        try {
+            if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) return false;
+            WifiAwareManager wm = (WifiAwareManager) getSystemService(WIFI_AWARE_SERVICE);
+            return wm != null && wm.isAvailable();
+        } catch (Exception e) { return false; }
+    }
+    void showConnectionCheck() {
+        immersive(false);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = col(); l.setPadding(dp(20), dp(24), dp(20), dp(20)); l.setBackgroundColor(UiSimplify.BG);
+        l.addView(title("فحص الاتصال قبل البث", 32, UiSimplify.NAVY));
+        l.addView(label("١ ثبّت نسخة الفحص نفسها على الجوالين.\n"
+            + "٢ صِل الجوالين كالمعتاد: مرسل هنا ومستقبل هناك، ووافق على الربط.\n"
+            + "٣ شغّل فيديو على المستقبل إن أردت قياس تجميده.\n"
+            + "٤ اضغط «ابدأ الفحص» واتركه ٣٠ ثانية، وأجب عن سؤال النغمة على المستقبل.\n"
+            + "٥ اضغط «أنهِ وأظهر التقرير» ثم انسخه وأرسله.", 17));
+        connCheck.wifiAwareHere = wifiAwareAvailable() ? 1 : 0;
+        l.addView(label("Wi-Fi Aware على هذا الجوال: "
+            + (connCheck.wifiAwareHere == 1 ? "متوفر" : "غير متوفر") + " (فحص فعلي الآن، لا وعد باعتماده).", 16));
+        if (role == Role.NONE) {
+            l.addView(bigBtn("ابدأ كمرسل للفحص", v -> { connCheck.armLink(System.currentTimeMillis()); startSender(); }));
+            l.addView(bigBtn("ابدأ كمستقبل للفحص", v -> { connCheck.armLink(System.currentTimeMillis()); startReceiver(); }));
+        } else {
+            l.addView(bigBtn("ابدأ الفحص الآن", v -> {
+                checkRunning = true;
+                connCheck.start(System.currentTimeMillis(), connected && approved);
+                connCheck.wifiAwareHere = wifiAwareAvailable() ? 1 : 0;
+                if (role == Role.SENDER && connected) {
+                    sendJson(msg("check_start", ""));
+                    connCheck.audioSent++;
+                    ui.postDelayed(() -> sendJson(msg("check_tone", "")), 1500);
+                    toast("بدأ الفحص — اتركه ٣٠ ثانية");
+                } else toast("اربط الجوالين أولًا ثم ابدأ الفحص من المرسل");
+            }));
+            l.addView(bigBtn("أنهِ وأظهر التقرير", v -> {
+                if (role == Role.SENDER && connected) sendJson(msg("check_stop", ""));
+                checkRunning = false;
+                ui.postDelayed(() -> { if (checkStatus != null)
+                    checkStatus.setText(connCheck.report(System.currentTimeMillis())); }, 800);
+            }));
+            l.addView(bigBtn("انسخ التقرير", v -> {
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(ClipData.newPlainText("walibra-check",
+                    connCheck.report(System.currentTimeMillis())));
+                toast("نُسخ التقرير — الصقه وأرسله");
+            }));
+        }
+        checkStatus = label(connCheck.report(System.currentTimeMillis()), 16);
+        l.addView(checkStatus);
+        l.addView(bigBtn("رجوع", v -> {
+            checkStatus = null;
+            if (role == Role.NONE) showHome(); else buildStageUi(role != Role.RECEIVER);
+        }));
+        sv.addView(l); setContentView(sv);
     }
 
     // ---------- roles & networking ----------
@@ -3219,7 +3655,7 @@ public class MainActivity extends Activity {
         endSession("تبديل دور");
         role = Role.RECEIVER; receiverHasScene = false; immersive(true);
         ScrollView sv = new ScrollView(this);
-        LinearLayout l = col(); l.setPadding(48, 64, 48, 48); l.setBackgroundColor(UiSimplify.BG);
+        LinearLayout l = col(); l.setPadding(dp(20), dp(24), dp(20), dp(20)); l.setBackgroundColor(uiBg());
         l.addView(title("المستقبل", 36, UiSimplify.NAVY));
         l.addView(label(UiSimplify.stepsFor("receiver"), 17));
         discoverStatus = label("نبحث عن المرسل تلقائيًا…", 17);
@@ -3233,6 +3669,8 @@ public class MainActivity extends Activity {
         ipInput.setTextDirection(View.TEXT_DIRECTION_LTR); ipInput.setGravity(Gravity.CENTER);
         l.addView(ipInput);
         l.addView(bigBtn("اتصل بالمرسل", v -> connectReceiver()));
+        l.addView(label("الربط خطوة خطوة: ١ افتح «جهاز مرسل» على الجوال الآخر ٢ صِل الجوالين بنقطة اتصال واحدة أو الواي فاي نفسه ٣ أدخل الرمز الظاهر هناك ٤ وافق على المرسل. عند الانقطاع يعيد هذا الجوال الربط وحده.", 16));
+        l.addView(bigBtn("حل مشكلة الاتصال — السبب والحل والبدائل", v -> showConnectionDoctor()));
         l.addView(bigBtn("رجوع", v -> showHome()));
         addAdvancedTo(l, "receiver", () -> {
             panel.addView(bigBtn("ابحث عن المرسل تلقائيًا من جديد", v -> searchSenderUi(true)));
@@ -3305,7 +3743,7 @@ public class MainActivity extends Activity {
                     try {
                         if (!TransferEngine.isValidIpv4(receiverIp)) {
                             setStatus("نبحث عن المرسل تلقائيًا…");
-                            String host = discoverSender(false);
+                            String host = discoverSender(attempt >= 2);
                             if (host == null) throw new NoRouteToHostException("not found");
                             receiverIp = host;
                             getPreferences(MODE_PRIVATE).edit().putString("lastIp", host).apply();
@@ -3327,8 +3765,9 @@ public class MainActivity extends Activity {
                                 : e instanceof NoRouteToHostException ? "noroute" : "unknown";
                         // A moved sender (new hotspot IP) is re-found, not retried blind.
                         if (attempt % 3 == 0) receiverIp = "";
-                        showRetry(TransferEngine.friendlyError(kind)
-                                + " (محاولة " + attempt + "، إعادة تلقائية بعد لحظات)");
+                        logLive("انقطع الربط: "+kind+" محاولة "+attempt);
+                        showRetry("سبب الانقطاع وحله: " + TransferEngine.friendlyError(kind)
+                                + " (محاولة " + attempt + "، إعادة ربط تلقائية بعد لحظات، وبحث أوسع عن المرسل كل ٣ محاولات)");
                         try { Thread.sleep(TransferEngine.backoffMs(attempt - 1)); }
                         catch (InterruptedException x) { return; }
                     }
@@ -3567,6 +4006,7 @@ public class MainActivity extends Activity {
                         String tok = m.optString("token");
                         if (!tok.equals(sessionToken)) sceneVersion = 0; // new sender session
                         sessionToken = tok; connected = true; approved = true; authed = true;
+                        connCheck.onConnected(System.currentTimeMillis());
                         sessionExpiresAt = m.optLong("sessionExpiresAt", 0); sessionWarned = false;
                         s.setSoTimeout(0);
                         touchActivity();
@@ -3587,7 +4027,9 @@ public class MainActivity extends Activity {
                     } else if (type.equals("pong")) {
                         connected = true;
                         long t0 = m.optLong("t", 0);
-                        if (t0 > 0) lastRtt = (System.currentTimeMillis() - t0) + "ms";
+                        if (t0 > 0) { long rtt=System.currentTimeMillis()-t0; lastRtt = rtt + "ms";
+                            rttSamples.add(String.valueOf(rtt)); if(rttSamples.size()>30)rttSamples.remove(0);
+                            if (checkRunning) connCheck.onRtt(rtt); }
                     } else if (type.equals("scene_ack")) {
                         lastAckedSceneVersion = Math.max(lastAckedSceneVersion, m.optLong("version"));
                         connected = true;
@@ -3632,6 +4074,15 @@ public class MainActivity extends Activity {
                                 showProgress("يرسل الفيديو…", ackedBytes, pendingSendFile.length(), false);
                         }
                         // Invalid ack: window stays shut, progress unmoved.
+                    } else if (type.equals("check_audio_ack")) {
+                        connCheck.audioAcked++;
+                    } else if (type.equals("check_audio_heard")) {
+                        connCheck.audioHeard = "yes".equals(m.optString("body")) ? 1 : 0;
+                    } else if (type.equals("check_peer")) {
+                        connCheck.wifiAwarePeer = m.optInt("aware", -1);
+                        connCheck.peerVideoSamples = m.optInt("vsamples", -1);
+                        connCheck.peerFreezeEvents = m.optInt("vfreeze", -1);
+                        connCheck.peerFreezeTotalMs = m.optLong("vfreezems", -1);
                     } else if (type.equals("file_ready")) {
                         connected = true; lastAckProgressMs = System.currentTimeMillis();
                         if ("ok".equals(m.optString("body"))) {
@@ -3662,7 +4113,9 @@ public class MainActivity extends Activity {
                         safeZones = incoming.optBoolean("safeZones", false);
                         String sp = incoming.optString("soundPath", "");
                         if (!sp.isEmpty()) soundPath = sp; // الصامت على المرسل = صامت هنا
-                        ui.post(() -> { immersive(true); if (root != null) root.setBackgroundColor(Color.BLACK); });
+                        ui.post(() -> { immersive(true); if (root != null) root.setBackgroundColor(Color.BLACK);
+                            if (incoming.optBoolean("lockRotation")) setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                            if (incoming.optBoolean("hideControl") && status != null) status.setVisibility(View.GONE); });
                         applyMediaGate(); refresh(); applyVideo();
                         JSONObject ack = msg("scene_ack",""); ack.put("version", ver); sendJson(ack);
                         setStatus("يعرض المشهد المعتمد رقم " + ver);
@@ -3689,6 +4142,38 @@ public class MainActivity extends Activity {
                         playTestTone();
                         speakLocal(m.optString("body"));
                     }); break;
+                    case "check_start": {
+                        checkRunning = true;
+                        connCheck.start(System.currentTimeMillis(), true);
+                        connCheck.wifiAwareHere = wifiAwareAvailable() ? 1 : 0;
+                        JSONObject cp = msg("check_peer", "");
+                        try { cp.put("aware", connCheck.wifiAwareHere); } catch (Exception e) {}
+                        sendJson(cp);
+                        ui.post(() -> toast("بدأ فحص الاتصال على هذا المستقبل"));
+                        break;
+                    }
+                    case "check_tone": {
+                        ui.post(() -> {
+                            playTestTone(); visualAlert("🔔 نغمة فحص الاتصال");
+                            new AlertDialog.Builder(this).setTitle("فحص الصوت")
+                                .setMessage("هل سمعت نغمة الفحص على هذا الجوال؟")
+                                .setPositiveButton("نعم، سمعتها", (d, w) -> sendJson(msg("check_audio_heard", "yes")))
+                                .setNegativeButton("لا، لم أسمعها", (d, w) -> sendJson(msg("check_audio_heard", "no")))
+                                .show();
+                        });
+                        sendJson(msg("check_audio_ack", ""));
+                        break;
+                    }
+                    case "check_stop": {
+                        checkRunning = false;
+                        JSONObject cp2 = msg("check_peer", "");
+                        try { cp2.put("aware", connCheck.wifiAwareHere);
+                              cp2.put("vsamples", connCheck.videoSamples);
+                              cp2.put("vfreeze", connCheck.freezeEvents);
+                              cp2.put("vfreezems", connCheck.freezeTotalMs); } catch (Exception e) {}
+                        sendJson(cp2);
+                        break;
+                    }
                     case "font": {
                         try {
                             byte[] data = Base64.decode(m.optString("body"), Base64.DEFAULT);
@@ -3785,7 +4270,7 @@ public class MainActivity extends Activity {
                         }
                         connected = true; lastChunkMs = System.currentTimeMillis(); // transfer = activity
                         if (receivedFileBytes > TransferEngine.MAX_FILE_BYTES) {
-                            receivingFile = false; showRetry("رُفض ملف أكبر من 120MB — اختر نسخة أخف."); break;
+                            receivingFile = false; showRetry(MoreImprovements.fileSizeAdvice(121L*1024*1024,120L*1024*1024)); break;
                         }
                         long now = System.currentTimeMillis();
                         boolean gap = write == 0 && offset > recvTracker.contiguous();
@@ -4064,7 +4549,8 @@ public class MainActivity extends Activity {
         JSONObject m = msg("approved", "");
         try { m.put("token", sessionToken); m.put("sessionExpiresAt", sessionExpiresAt); } catch (Exception e) {}
         sendJsonTo(target, channel, m);
-        connected = true; approved = true; touchActivity(); lastAckedSceneVersion = 0; lastSentSceneBody = "";
+        connected = true; approved = true; touchActivity(); lastAckedSceneVersion = 0;
+        connCheck.onConnected(System.currentTimeMillis()); lastSentSceneBody = "";
         hideProgress();
         setStatus("مقترن بالمستقبل ✓ — اعرض الآن");
         pushScene();
@@ -4135,7 +4621,8 @@ public class MainActivity extends Activity {
     }
     void sendJson(JSONObject m) { sendJsonTo(out, m); }
     void pushScene() {
-        refresh();
+        refresh(); lastShowMs=System.currentTimeMillis();
+        try{getPreferences(MODE_PRIVATE).edit().putString("lastScene",scene.toString()).apply();}catch(Exception e){}
         if (!undoing && (role == Role.SENDER || role == Role.SINGLE)) {
             String snap = scene.toString();
             if (!snap.equals(lastSnapshot)) {
@@ -4153,7 +4640,7 @@ public class MainActivity extends Activity {
             setStatus("المشهد نفسه معروض ومؤكد ✓ لا تكرار");
             return;
         }
-        sceneVersion++; lastSentSceneBody = body;
+        sceneVersion++; scenesSent++; if(liveStartMs==0)liveStartMs=System.currentTimeMillis(); lastSentSceneBody = body;
         JSONObject m = msg("scene", body);
         try { m.put("version", sceneVersion); m.put("epoch", sceneStartMs); } catch (Exception e) {}
         sendJson(m);
@@ -4213,6 +4700,18 @@ public class MainActivity extends Activity {
             } catch (Exception e) { toast("تعذر قراءة QR، قرّب الكاميرا وحاول أو أدخل يدويًا"); }
             return;
         }
+        if ((req == 83 || req == 84) && data.getData() != null) {
+            Uri fu = data.getData();
+            io.execute(() -> { try {
+                if (req == 83) { try (OutputStream os = getContentResolver().openOutputStream(fu)) {
+                    os.write(backupJson().getBytes(StandardCharsets.UTF_8)); }
+                    ui.post(() -> toast("صُدّرت العبارات والمشاهد والإعدادات إلى ملف")); }
+                else { String txt; try (InputStream is = getContentResolver().openInputStream(fu)) {
+                    txt = new String(readAll(is), StandardCharsets.UTF_8); }
+                    ui.post(() -> restoreBackupJson(txt)); }
+            } catch (Exception e) { ui.post(() -> toast("تعذر ملف التصدير/الاستيراد")); } });
+            return;
+        }
         if (data.getData() == null) return;
         Uri uri = data.getData();
         io.execute(() -> {
@@ -4254,7 +4753,7 @@ public class MainActivity extends Activity {
                     String ext = req == 2 ? ".mp4" : ".mp3";
                     File f = new File(getCacheDir(), "walibra_media_local" + ext);
                     copyUri(uri, f);
-                    if (f.length() > 120L * 1024 * 1024) { toast("الملف أكبر من 120MB، اختر نسخة أخف"); return; }
+                    if (f.length() > 120L * 1024 * 1024) { toast(MoreImprovements.fileSizeAdvice(f.length(),120L*1024*1024)); return; }
                     videoFile = f;
                     // Not playing yet: playback starts only after the
                     // receiver verifies + prepares it (file_ready gate).
@@ -4491,6 +4990,20 @@ public class MainActivity extends Activity {
     }
     void tick() {
         long now = System.currentTimeMillis();
+        if (checkRunning) {
+            connCheck.sampleConnected(now, connected && approved);
+            if (role == Role.RECEIVER && videoView != null) {
+                try { connCheck.onVideoSample(now, videoView.getCurrentPosition(), videoView.isPlaying()); }
+                catch (Exception e) {}
+            }
+            if (role == Role.SENDER && connected && now - checkLastPingMs >= 1000) {
+                checkLastPingMs = now;
+                JSONObject ping = msg("ping", "");
+                try { ping.put("t", now); } catch (Exception e) {}
+                sendJson(ping);
+            }
+            if (checkStatus != null) checkStatus.setText(connCheck.report(now));
+        }
         try {
             // انتهاء رمز/QR قبل الاقتران: تدوير تلقائي، لا قبول لرمز منتهٍ.
             if (role == Role.SENDER && !connected
@@ -4537,6 +5050,10 @@ public class MainActivity extends Activity {
                     } else {
                         connected = false; approved = false; cancelSend = true;
                         showRetry("انقطع المستقبل بعد أسئلة متكررة بلا رد — سيعود وحده عند عودته، أو اضغط «حاول من جديد» لإعادة إرسال الفيديو/المشهد.");
+                        logError("انقطع المستقبل بعد أسئلة متكررة");
+                        if (senderAlert) { try { if (toneGen == null) toneGen = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+                            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 400); } catch (Exception e) {}
+                            if (vibrateOn) vibrate(MoreImprovements.vibrateMs("disconnect")); }
                     }
                     try { if (socket != null) socket.close(); } catch (Exception e) {}
                 }
@@ -4589,6 +5106,14 @@ public class MainActivity extends Activity {
                     try { scene.put("caption", cur); } catch (Exception e) {}
                     if (role == Role.SENDER) pushScene();
                 }
+            }
+            if (tempHere()>=42&&!saverMode){saverMode=true;perfMode="خفيف";
+                toast(MoreImprovements.heatAdvice(tempHere()));}
+            if (MoreImprovements.autosaveDue(now,lastAutosaveMs)) { lastAutosaveMs=now;
+                try{getPreferences(MODE_PRIVATE).edit().putString("lastScene",scene.toString()).apply();}catch(Exception e){} }
+            if ((role==Role.SENDER||role==Role.SINGLE) && now-lastShowMs>180_000 && now-lastBatteryWarnMs>180_000) {
+                lastBatteryWarnMs=now; toast(MoreImprovements.silenceAdvice(now-lastShowMs));
+                if(vibrateOn)vibrate(MoreImprovements.vibrateMs("silence"));
             }
             if (foreground && stageAnimated()) refresh();
         } catch (Exception e) {}
@@ -5505,4 +6030,567 @@ public class MainActivity extends Activity {
             layout.draw(cv); cv.restore();
         }
     }
+    // ---------- تحسينات 13-96 وعلاج مواضيع الفشل ----------
+    String curText(){return textInput==null?"":textInput.getText().toString().trim();}
+    int batteryHere(){Intent i=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return i==null?-1:i.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);}
+    int tempHere(){Intent i=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return i==null?-1:i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE,-1)/10;}
+    long rttMs(){try{return Long.parseLong(lastRtt.replace("ms","").trim());}catch(Exception e){return 0;}}
+    String qualityNow(){return MoreImprovements.linkQuality(connected&&approved,rttMs(),linkBps);}
+    void infoDlg(String title,String msg){new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
+        .setPositiveButton("تم",null).setNeutralButton("انسخ",(d,w)->copyText(msg)).show();}
+    void inputDlg(String title,String hint,String init,java.util.function.Consumer<String> ok){
+        EditText in=input(hint,init);in.setMinLines(2);
+        new AlertDialog.Builder(this).setTitle(title).setView(in)
+        .setPositiveButton("موافق",(d,w)->ok.accept(in.getText().toString()))
+        .setNegativeButton("إلغاء",null).show();}
+    void chooseDlg(String title,String[] items,java.util.function.IntConsumer ok){
+        new AlertDialog.Builder(this).setTitle(title).setItems(items,(d,w)->ok.accept(w))
+        .setNegativeButton("إغلاق",null).show();}
+    JSONObject addTextRegion(String text,int y,int h,int size,int bg,String frame){
+        try{JSONObject r=region("text",60,y,960,h,text,size);r.put("bg",bg);r.put("frame",frame);
+            if((bg>>>24)>200)r.put("color",MoreImprovements.readableTextColor(bg));
+            r.put("z",regions().length());regions().put(r);selected=regions().length()-1;
+            refresh();pushScene();return r;}catch(Exception e){return null;}}
+    void saveMorePrefs(){getPreferences(MODE_PRIVATE).edit()
+        .putString("audienceQueue",String.join("\n",audienceQueue))
+        .putString("moments",String.join("\n",moments))
+        .putString("segmentsDone",String.join(",",segmentsDone))
+        .putString("favorites",String.join("\n",favorites))
+        .putString("goalName",goalName).putInt("goalDone",goalDone).putInt("goalTarget",goalTarget)
+        .putBoolean("beginnerMode",beginnerMode).putBoolean("senderAlert",senderAlert).apply();saveUiPrefs();}
+    String backupJson(){try{JSONObject all=new JSONObject();
+        all.put("scene",scene);all.put("savedScenes",savedScenes().toString());
+        all.put("customPhrases",getPreferences(MODE_PRIVATE).getString("customPhrases",""));
+        all.put("shortcuts",getPreferences(MODE_PRIVATE).getString("shortcuts",""));
+        all.put("segmentsDone",String.join(",",segmentsDone));
+        all.put("audienceQueue",String.join("\n",audienceQueue));
+        all.put("moments",String.join("\n",moments));
+        all.put("favorites",String.join("\n",favorites));
+        all.put("theme",themeIdx);all.put("pinHash",getPreferences(MODE_PRIVATE).getString("pinHash",""));
+        all.put("soundLogJson",soundLogJson());
+        all.put("pyProjects",getPreferences(MODE_PRIVATE).getString("pyProjects","{}"));
+        return all.toString();}catch(Exception e){return "{}";}}
+    void restoreBackupJson(String txt){try{JSONObject all=new JSONObject(txt);
+        JSONObject imp=sanitizeScene(all.optJSONObject("scene"));if(imp!=null)scene=imp;
+        getPreferences(MODE_PRIVATE).edit()
+          .putString("savedScenes",all.optString("savedScenes","{}"))
+          .putString("customPhrases",all.optString("customPhrases",""))
+          .putString("shortcuts",all.optString("shortcuts",""))
+          .putString("soundLogJson",all.optString("soundLogJson","[]"))
+          .putString("pyProjects",all.optString("pyProjects","{}")).apply();
+        selected=0;syncPanel();pushScene();toast("استُعيدت النسخة الاحتياطية");
+        }catch(Exception e){toast("لا نسخة احتياطية صالحة");logError("استعادة نسخة فاشلة");}}
+    byte[] readAll(InputStream is)throws Exception{ByteArrayOutputStream b=new ByteArrayOutputStream();
+        byte[] buf=new byte[8192];int n;while((n=is.read(buf))>0)b.write(buf,0,n);return b.toByteArray();}
+
+    // ---------- إيتر — مساعدك الرسمي داخل WALIBRA ----------
+    String etherTopic(){return getPreferences(MODE_PRIVATE).getString("etherTopic","");}
+    void showEtherAssistant(){
+        if(controlLocked){unlockControl(this::showEtherAssistant);return;}
+        LinearLayout box=col(); box.setPadding(dp(14),dp(10),dp(14),dp(10));
+        box.addView(label(EtherAssistant.HONESTY,15));
+        String topic=etherTopic();
+        box.addView(label(topic.isEmpty()?"موضوع بثك: لم يُحدد بعد — ابدأ بالتجهيز."
+            :"موضوع بثك المحفوظ: "+topic,16));
+        final AlertDialog[] dlg=new AlertDialog[1];
+        box.addView(bigBtn("١ تجهيز قبل البث — موضوع وعبارات وأسئلة واستطلاع",
+            v->{dlg[0].dismiss();etherPrepare();}));
+        box.addView(bigBtn("٢ ردود قصيرة على تعليقات المشاهدين",
+            v->{dlg[0].dismiss();etherReply();}));
+        box.addView(bigBtn("٣ تحريك البث عند الصمت",
+            v->{dlg[0].dismiss();etherSilence();}));
+        box.addView(bigBtn("٤ تلخيص بعد البث",
+            v->{dlg[0].dismiss();etherSummary();}));
+        ScrollView sv=new ScrollView(this); sv.addView(box);
+        dlg[0]=new AlertDialog.Builder(this).setTitle(EtherAssistant.TITLE).setView(sv)
+            .setNegativeButton("إغلاق",null).show();
+    }
+    void etherPrepare(){
+        inputDlg("إيتر يجهّز بثك — ما موضوع البث؟","مثال: درس عربي، مسابقة أسئلة، قصص",
+            etherTopic(),topic->{
+            String t=topic.trim();
+            getPreferences(MODE_PRIVATE).edit().putString("etherTopic",t).apply();
+            List<String> items=new ArrayList<>();
+            for(String x:EtherAssistant.preparePhrases(t))items.add("عبارة: "+x);
+            for(String x:EtherAssistant.prepareQuestions(t))items.add("سؤال: "+x);
+            items.add("استطلاع: "+EtherAssistant.preparePoll(t));
+            items.add("احفظ الأسئلة في قائمة أسئلة الجمهور");
+            items.add("انسخ خطة التجهيز كاملة");
+            chooseDlg("خطة إيتر قبل البث — اختر بندًا لمراجعته، لا عرض قبل موافقتك",
+                items.toArray(new String[0]),w->{
+                if(w<items.size()-2){
+                    String item=items.get(w);
+                    etherReview(item.substring(item.indexOf(": ")+2));
+                }else if(w==items.size()-2){
+                    for(String q:EtherAssistant.prepareQuestions(t))
+                        if(!audienceQueue.contains(q))audienceQueue.add(q);
+                    saveMorePrefs();toast("حُفظت الأسئلة في قائمة الجمهور، تعرضها أنت متى شئت");
+                }else copyText(EtherAssistant.preparePlan(t));
+            });
+        });
+    }
+    void etherReply(){
+        String init=assistInput!=null?assistInput.getText().toString():"";
+        inputDlg("إيتر يقترح ردًا — الصق تعليق المشاهد","تعليق المشاهد",init,comment->{
+            if(comment.trim().isEmpty()){toast("الصق تعليق المشاهد أولًا");return;}
+            List<String> sug=EtherAssistant.replySuggestions(comment,etherTopic());
+            chooseDlg("ردود إيتر المقترحة — اختر لمراجعته، لا إرسال تلقائي",
+                sug.toArray(new String[0]),w->etherReview(sug.get(w)));
+        });
+    }
+    void etherSilence(){
+        long idle=System.currentTimeMillis()-lastShowMs;
+        List<String> moves=EtherAssistant.silenceMoves(etherTopic(),idle);
+        chooseDlg("تحريك البث — "+EtherAssistant.silenceNote(idle),
+            moves.toArray(new String[0]),w->etherReview(moves.get(w)));
+    }
+    void etherSummary(){
+        String report=BroadcastImprovements.report(liveStartMs,System.currentTimeMillis(),
+            liveLog,scenesSent,phrasesShown,emergencyCount,connected&&approved);
+        String sum=EtherAssistant.afterSummary(etherTopic(),report,moments,audienceQueue,
+            MoreImprovements.segmentReminder(segmentsDone));
+        new AlertDialog.Builder(this).setTitle("تلخيص إيتر بعد البث").setMessage(sum)
+            .setPositiveButton("انسخ التلخيص",(d,w)->copyText(sum))
+            .setNeutralButton("عبارة ختام للمراجعة",(d,w)->etherReview(EtherAssistant.closingPhrase(etherTopic())))
+            .setNegativeButton("إغلاق",null).show();
+    }
+    /** قائمة موافقة واحدة: لا عرض ولا نطق قبل ضغط وليد «موافق». */
+    void etherReview(String suggestion){
+        assistQueue.clear(); assistQueue.add(suggestion);
+        LinearLayout box=col(); box.setPadding(dp(14),dp(10),dp(14),dp(10));
+        box.addView(label(suggestion,19));
+        box.addView(label("لا يُعرض ولا يُنطق شيء إلا بضغطك «موافق».",15));
+        final AlertDialog[] dlg=new AlertDialog[1];
+        box.addView(bigBtn("موافق، اعرضه",v->{dlg[0].dismiss();
+            String t=assistQueue.isEmpty()?suggestion:assistQueue.remove(0);
+            logLive("وافق وليد على اقتراح إيتر وعُرض: "+t); speakMode(t,true,false);}));
+        box.addView(bigBtn("موافق، اعرضه وانطقه",v->{dlg[0].dismiss();
+            String t=assistQueue.isEmpty()?suggestion:assistQueue.remove(0);
+            logLive("وافق وليد على اقتراح إيتر وعُرض ونُطق: "+t); speakMode(t,true,true);}));
+        box.addView(bigBtn("عدّله بنفسي ثم راجعه",v->{dlg[0].dismiss();
+            inputDlg("عدّل اقتراح إيتر","النص المعدّل",suggestion,edited->{
+                if(!edited.trim().isEmpty())etherReview(edited.trim());});}));
+        box.addView(bigBtn("تجاهله",v->{dlg[0].dismiss();
+            assistQueue.clear();toast("تُجاهل اقتراح إيتر");}));
+        ScrollView sv=new ScrollView(this); sv.addView(box);
+        dlg[0]=new AlertDialog.Builder(this)
+            .setTitle("إيتر يقترح — راجع قبل أي عرض أو نطق").setView(sv)
+            .setNegativeButton("إغلاق",null).show();
+    }
+    void showChangelog(){infoDlg("WALIBRA 8.6 — نسخة أخيرة واحدة وسجل تغيير",
+        "الإصدار الحالي: 8.6-ether (versionCode 14). ثبّتها ترقية فوق أي نسخة سابقة، ولا تحتاج غيرها.\n\n"
+        +"الجديد: «إيتر — مساعدك الرسمي» أول لوحة المرسل: تجهيز موضوع وعبارات وأسئلة واستطلاع قبل البث، "
+        +"ردود قصيرة على التعليقات، تحريك عند الصمت، وتلخيص بعد البث. كل اقتراح بموافقتك قبل العرض أو النطق، "
+        +"ويعمل دون نت بقوالب محلية؛ ليس عقل إيتر الكامل ولا يتصل بموقع إيتر دون مفاتيح ونت. زر جيم وكل الميزات باقية.\n\n"
+        +"ما جُمع فيها:\n١ فحص اتصال وحل اتصال وواجهة هادئة بلا كلمات مقطوعة وQR صغير.\n"
+        +"٢ أفكار مشروعك الأول: مناطق وقوالب وبطاقات وورقة كتابة وأمر عربي.\n"
+        +"٣ تحسينات البث الـ12: طوارئ وعبارات وخلفيات وشريط أخبار وقرعة وتقرير.\n"
+        +"٤ تحسينات ١٣–٩٦: ترجمة وردود وفقرات وأسئلة وقفل ونسخ احتياطي وتدريب وكل شيء جاهز.\n"
+        +"٥ علاج فشل: اتصال وفيديو وصوت وحذف وتباين وبطارية وحرارة وإشعارات ودوران ونطق وملفات كبيرة.\n\n"
+        +"بصدق: لا إثبات نهائي دون تجربة جواليك وبث فعلي؛ فحص الاتصال داخل التطبيق يثبت بالأرقام.\n\n"
+        +"خريطة أماكن الأقسام:\n"+String.join("\n",MoreImprovements.SECTION_MAP));}
+    void showMoreImprovements(){
+        if(controlLocked){unlockControl(()->showMoreImprovements());return;}
+        String[] items={
+        "سجل التغيير وخريطة الأماكن — نسخة أخيرة واحدة",
+        "١٣ ترجمة عبارات دون نت","١٤ ردود مقترحة على تعليقات","١٥ مؤقت فقرات وتنبيه",
+        "١٦ لوحة أسئلة كبيرة","١٧ إيموجي وملصقات بحجم","١٨ إطار وشعار في زاوية",
+        "١٩ موسيقى خلفية هادئة منخفضة","٢٠ ملخص بث نصي","٢١ وضع تدريب دون تيك توك",
+        "٢٢ نسخ احتياطي واستعادة","٢٣ تنبيه انقطاع وإعادة ربط","٢٤ قفل تحكم برقم سري",
+        "٢٥ ربط بنقطة اتصال وبدائل","٢٦ جودة فيديو تتكيف","٢٧ تقديم صوت أو صورة",
+        "٢٨ حفظ آخر مشهد واستعادته","٢٩ بحث سريع شامل","٣٠ اختصارات عباراتي أولًا",
+        "٣١ بطارية الجوالين","٣٢ توفير بيانات وبطارية","٣٣ كتم إشعارات أثناء البث",
+        "٣٤ زر جيم لاقتراح رد","٣٥ أسئلة جمهور واحدًا واحدًا","٣٦ شاشة انتظار بعدّ تنازلي",
+        "٣٧ شخصية متحركة تتكلم","٣٨ بطاقة جميلة تلقائيًا","٣٩ إبراز اسم مشاهد",
+        "٤٠ مؤثرات صوتية خفيفة","٤١ فقرات بث جاهزة","٤٢ تذكير فقرات لم تُعرض",
+        "٤٣ لا إزعاج للمرسل","٤٤ اهتزاز عند سؤال أو انقطاع","٤٥ ألوان واجهة محفوظة",
+        "٤٦ خط أكبر تلقائيًا","٤٧ صورة ونص وصوت كمشهد واحد","٤٨ كرر آخر عرض",
+        "٤٩ عبارات حسب الموضوع","٥٠ سؤال مشاهد كبطاقة","٥١ أهلًا بالجدد",
+        "٥٢ أهداف بث للمرسل فقط","٥٣ تنبيه طول الصمت","٥٤ أفضل لحظات",
+        "٥٥ قصص صور متتابعة","٥٦ سبورة شرح","٥٧ مؤشر جودة اتصال",
+        "٥٨ استعادة بعد إغلاق مفاجئ","٥٩ مشاركة تقرير بموافقتي","٦٠ سماع العبارة قبل عرضها",
+        "٦١ نطق أوضح بوقفات","٦٢ تخفيف فيديو عند الضعف","٦٣ تشكيل وخطوط عرض",
+        "٦٤ قص وتكبير وفلتر صورة","٦٥ تذكّر الجوال الثاني","٦٦ أزرار أكبر وبحث أسرع",
+        "٦٧ نسخ مشهد وتعديله","٦٨ ترتيب أسئلة وإخفاء المجاب","٦٩ رسم جودة في التقرير",
+        "٧٠ قفل وبصمة للمرسل","٧١ توفير بطارية","٧٢ فحص سريع قبل البث",
+        "٧٣ معاينة صوت وصورة قبل الإرسال","٧٤ إلغاء آخر إجراء","٧٥ إعادة الملغي",
+        "٧٦ مفضلة أعلى","٧٧ ألوان تنبيه","٧٨ شرح أول مرة لكل قسم",
+        "٧٩ وضع يد واحدة","٨٠ منع إطفاء الشاشة","٨١ سطوع عرض ثابت",
+        "٨٢ حفظ تلقائي كل دقيقة","٨٣ تصدير واستيراد من ملف","٨٤ اختبار صوت وفيديو ونص",
+        "٨٥ ساعة وسماعة بلوتوث","٨٦ ساعة وتاريخ حيان","٨٧ عدّاد مشاهدة يدوي",
+        "٨٨ تنبيه مرسل فقط عند الانقطاع","٨٩ إخفاء تحكم من شاشة العرض","٩٠ قفل دوران العرض",
+        "٩١ نسخة احتياطية قبل تحديث","٩٢ سجل أخطاء قابل للنسخ","٩٣ مبتدئ ومحترف",
+        "٩٤ تذكير موعد بث","٩٥ مكتبة أصوات تنبيه","٩٦ كل شيء جاهز"};
+        chooseDlg("تحسينات إضافية ١٣–٩٦ وعلاج الفشل",items,w->{
+            if(w==0){showChangelog();return;} moreAction(w+12);});}
+    void unlockControl(Runnable after){
+        inputDlg("قفل التحكم — أدخل الرقم السري","٤–٦ أرقام","",pin->{
+            if(MoreImprovements.pinMatches(pin,getPreferences(MODE_PRIVATE).getString("pinHash",""))){
+                controlLocked=false;toast("فُتح قفل التحكم");after.run();}
+            else{toast("رقم سري خطأ");logError("محاولة فتح قفل برقم خطأ");}});}
+    void moreAction(int n){
+        String text=curText();
+        switch(n){
+        case 13: chooseDlg("ترجمة دون نت — قاموس عبارات بث محدود",MoreImprovements.LANG_LABELS,lang->{
+            String tr=MoreImprovements.translate(text.isEmpty()?"أهلًا وسهلًا بكم":text,lang);
+            if(tr==null)infoDlg("ترجمة دون نت","هذه العبارة ليست في القاموس المدمج المحدود، فلا أخمن ترجمتها. جرّب عبارة بث معروفة أو اكتب الترجمة يدويًا.");
+            else addTextRegion(tr,1560,200,54,0x66000000,"none");});break;
+        case 14: case 34: {String comment=assistInput!=null&&!assistInput.getText().toString().trim().isEmpty()
+                ?assistInput.getText().toString():text;
+            if(comment.isEmpty()){toast("الصق تعليق المشاهد في صندوق النص أو المساعد أولًا");break;}
+            List<String> sug=MoreImprovements.replySuggestions(comment);
+            chooseDlg(n==34?"جيم يقترح — راجع قبل العرض، لا إرسال تلقائي":"ردود مقترحة — راجع قبل العرض",
+                sug.toArray(new String[0]),w->{assistQueue.clear();assistQueue.add(sug.get(w));
+                    toast("الاقتراح بانتظار موافقتك: "+sug.get(w));});}break;
+        case 15: case 41: {String[] seg=new String[MoreImprovements.SEGMENTS.length];
+            for(int i=0;i<seg.length;i++)seg[i]=MoreImprovements.SEGMENTS[i]+" — "+MoreImprovements.SEGMENT_MIN[i]
+                +" دقائق"+(segmentsDone.contains(MoreImprovements.SEGMENTS[i])?" ✓":"");
+            chooseDlg("فقرات البث — اضغط لبدء مؤقتها وعرضها",seg,w->{segmentIdx=w;
+                segmentsDone.add(MoreImprovements.SEGMENTS[w]);saveMorePrefs();
+                addTextRegion("فقرة: "+MoreImprovements.SEGMENTS[w],620,360,110,0xFF1E3A5F,"gold");
+                startCountdown(MoreImprovements.SEGMENT_MIN[w]*60);});}break;
+        case 16: inputDlg("لوحة أسئلة — سؤال في كل سطر","اكتب الأسئلة",String.join("\n",audienceQueue),in->{
+            audienceQueue.clear();audienceQueue.addAll(MoreImprovements.parseLines(in));saveMorePrefs();
+            if(!audienceQueue.isEmpty())addTextRegion("❓ "+audienceQueue.get(0),420,560,92,0xFF1E3A5F,"gold");});break;
+        case 17: chooseDlg("إيموجي وملصقات — الحجم الحالي "+stickerSize,MoreImprovements.EMOJIS,w->{
+            try{JSONObject r=region("sticker",390,700,300,300,MoreImprovements.EMOJIS[w],stickerSize);
+                r.put("anim","bounce");r.put("z",regions().length());regions().put(r);}catch(Exception e){}
+            stickerSize=MoreImprovements.nextStickerSize(stickerSize);refresh();pushScene();});break;
+        case 18: {String[] opts=new String[MoreImprovements.FRAME_LABELS.length+MoreImprovements.LOGO_CORNERS.length];
+            System.arraycopy(MoreImprovements.FRAME_LABELS,0,opts,0,MoreImprovements.FRAME_LABELS.length);
+            for(int i=0;i<MoreImprovements.LOGO_CORNERS.length;i++)opts[MoreImprovements.FRAME_LABELS.length+i]="شعار WALIBRA "+MoreImprovements.LOGO_CORNERS[i];
+            chooseDlg("إطار وشعار في زاوية",opts,w->{JSONObject s=sel();
+                if(w<MoreImprovements.FRAME_IDS.length){if(s!=null)try{s.put("frame",MoreImprovements.FRAME_IDS[w]);}catch(Exception e){}}
+                else{int[] pos=MoreImprovements.logoPos(w-MoreImprovements.FRAME_IDS.length,STAGE_W,STAGE_H);
+                    try{JSONObject r=region("text",pos[0],pos[1],300,80,"WALIBRA",44);r.put("z",99);regions().put(r);}catch(Exception e){}}
+                refresh();pushScene();});}break;
+        case 19: chooseDlg("موسيقى خلفية هادئة بمستوى منخفض",MoreImprovements.BG_MUSIC_LABELS,w->{
+            playAssetSound(MoreImprovements.BG_MUSIC[w],true,true);musicVolume=MoreImprovements.BG_MUSIC_VOLUME;
+            ui.postDelayed(()->{try{if(music!=null)music.setVolume(musicVolume,musicVolume);}catch(Exception e){}},400);
+            toast("موسيقى منخفضة تحت النطق");});break;
+        case 20: infoDlg("ملخص بث نصي",MoreImprovements.liveSummary(
+            BroadcastImprovements.report(liveStartMs,System.currentTimeMillis(),liveLog,scenesSent,phrasesShown,emergencyCount,connected&&approved),moments));break;
+        case 21: infoDlg("وضع تدريب — بث تجريبي دون تيك توك",String.join("\n",MoreImprovements.TRAINING_STEPS)
+            +"\n\nجرّب هنا بأمان: لا شيء يصل لجمهور حتى تفتح تيك توك بنفسك.");
+            if(role==Role.NONE)startSingle();break;
+        case 22: case 91: {String[] opts={"انسخ النسخة الاحتياطية","استعد من الحافظة","صدّر إلى ملف","استورد من ملف"};
+            chooseDlg(n==91?"نسخة احتياطية قبل تحديث — "+MoreImprovements.preUpdateNote():"نسخ احتياطي إعدادات ومشاهد",opts,w->{
+                if(w==0)copyText(backupJson());
+                else if(w==1){try{ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                    restoreBackupJson(cm.getPrimaryClip().getItemAt(0).getText().toString());}catch(Exception e){toast("لا نسخة في الحافظة");}}
+                else if(w==2){Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.setType("application/json");
+                    i.putExtra(Intent.EXTRA_TITLE,MoreImprovements.exportFileName("backup"));startActivityForResult(i,83);}
+                else{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");startActivityForResult(i,84);}});}break;
+        case 23: infoDlg("تنبيه انقطاع وإعادة ربط سريع",MoreImprovements.reconnectAdvice(connected&&approved,TransferEngine.isValidIpv4(localIp()))
+            +"\nالجودة الآن: "+MoreImprovements.qualityDot(qualityNow()));
+            if(!(connected&&approved))retryConnect();break;
+        case 24: case 70: {String hash=getPreferences(MODE_PRIVATE).getString("pinHash","");
+            boolean bioHw=false,bioEnrolled=false;
+            try{android.hardware.biometrics.BiometricManager bm=(android.hardware.biometrics.BiometricManager)getSystemService(BIOMETRIC_SERVICE);
+                int can=bm==null?android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE:bm.canAuthenticate();
+                bioHw=can!=android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE;
+                bioEnrolled=can==android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS;}catch(Exception e){}
+            String note=MoreImprovements.biometricNote(bioHw,bioEnrolled);
+            if(hash.isEmpty())inputDlg("قفل تحكم — اختر رقمًا سريًا ٤–٦ أرقام\n"+note,"الرقم السري","",pin->{
+                if(!MoreImprovements.validPin(pin)){toast("الرقم يجب أن يكون ٤–٦ أرقام");return;}
+                getPreferences(MODE_PRIVATE).edit().putString("pinHash",MoreImprovements.pinHash(pin)).apply();
+                toast("حُفظ الرقم السري بصمته فقط");});
+            else chooseDlg("قفل التحكم\n"+note,new String[]{"اقفل التحكم الآن","غيّر الرقم السري","أزل القفل"},w->{
+                if(w==0){controlLocked=true;toast("قُفل التحكم — افتحه من التحسينات");}
+                else if(w==1)unlockControl(()->inputDlg("رقم سري جديد","٤–٦ أرقام","",pin->{
+                    if(MoreImprovements.validPin(pin)){getPreferences(MODE_PRIVATE).edit()
+                        .putString("pinHash",MoreImprovements.pinHash(pin)).apply();toast("غُيّر الرقم السري");}}));
+                else unlockControl(()->{getPreferences(MODE_PRIVATE).edit().remove("pinHash").apply();toast("أُزيل القفل");});});}break;
+        case 25: chooseDlg("ربط بنقطة اتصال وبدائل — أندرويد يطلب تفعيل النقطة من إعداداته",
+            MoreImprovements.LINK_FALLBACKS,w->{
+                if(w==0){try{startActivity(new Intent("android.settings.TETHER_SETTINGS"));}
+                    catch(Exception e){try{startActivity(new Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS));}catch(Exception e2){toast("افتح إعدادات نقطة الاتصال يدويًا");}}}
+                else if(w==2){if(role==Role.RECEIVER)wifiDirectReceiver();else wifiDirectSender();}
+                else showConnectionDoctor();});break;
+        case 26: case 62: {String q=MoreImprovements.adaptiveQuality(rttMs(),linkBps,saverMode);
+            try{scene.put("videoQuality",q);}catch(Exception e){}
+            infoDlg("جودة فيديو تتكيف مع الاتصال","الجودة المقترحة الآن: "+q+"\n"+MoreImprovements.autoVideoAction(q)
+                +"\nزمن الرد: "+lastRtt+" — السرعة: "+linkBps);
+            if(q.startsWith("خفيفة")&&videoFile!=null&&videoFile.exists())compressAndSend(videoFile);}break;
+        case 27: {String[] opts={"الصوت قبل الصورة ٣ ثوانٍ","الصوت قبل الصورة ثانية","معًا","الصورة قبل الصوت ثانية","الصورة قبل الصوت ٣ ثوانٍ"};
+            int[] vals={3,1,0,-1,-3};
+            chooseDlg("تقديم صوت أو صورة — الحالي: "+MoreImprovements.avOffsetLabel(avOffsetSec),opts,w->{
+                avOffsetSec=MoreImprovements.clampAvOffset(vals[w]);saveUiPrefs();
+                toast(MoreImprovements.avOffsetLabel(avOffsetSec));});}break;
+        case 28: case 58: {String last=getPreferences(MODE_PRIVATE).getString("lastScene","");
+            if(last.isEmpty())toast("لا مشهد محفوظ بعد");
+            else try{JSONObject ls=sanitizeScene(new JSONObject(last));
+                if(ls!=null){scene=ls;selected=0;refresh();pushScene();toast("استُعيد آخر مشهد");}}catch(Exception e){toast("تعذرت الاستعادة");}}break;
+        case 29: case 66: inputDlg("بحث سريع في أزرار وعبارات ومشاهد","اكتب كلمة","",q->{
+            List<String> all=new ArrayList<>(buttonActions().keySet());
+            all.addAll(Arrays.asList(BroadcastImprovements.PHRASES));all.addAll(phrases);
+            JSONObject sc=savedScenes();Iterator<String> it=sc.keys();while(it.hasNext())all.add("مشهد: "+it.next());
+            List<String> hits=MoreImprovements.searchAll(q,all);
+            if(hits.isEmpty()){toast("لا نتائج");return;}
+            chooseDlg("نتائج البحث",hits.toArray(new String[0]),w->{String hit=hits.get(w);
+                if(buttonActions().containsKey(hit))buttonActions().get(hit).run();
+                else if(hit.startsWith("مشهد: "))showSavedScenes();
+                else speakMode(hit,true,false);});});break;
+        case 30: case 76: {List<String> user=MoreImprovements.parseLines(getPreferences(MODE_PRIVATE).getString(n==76?"favorites":"shortcuts",""));
+            List<String> ordered=n==76?MoreImprovements.favoritesFirst(user,new ArrayList<>(buttonActions().keySet()))
+                :MoreImprovements.shortcutsFirst(user,Arrays.asList(BroadcastImprovements.PHRASES));
+            String[] opts=new String[ordered.size()+1];opts[0]=n==76?"+ ثبّت زرًا في المفضلة":"+ أضف اختصار عبارة";
+            for(int i=0;i<ordered.size();i++)opts[i+1]=ordered.get(i);
+            chooseDlg(n==76?"مفضلة أعلى الشاشة":"اختصارات عباراتي أولًا",opts,w->{
+                if(w==0)inputDlg(opts[0],"اكتب الاسم","",in->{if(in.trim().isEmpty())return;
+                    if(n==76){favorites.add(in.trim());saveMorePrefs();}
+                    else{String old=getPreferences(MODE_PRIVATE).getString("shortcuts","");
+                        getPreferences(MODE_PRIVATE).edit().putString("shortcuts",old+"\n"+in.trim()).apply();}
+                    toast("حُفظ في الأعلى");});
+                else{String hit=ordered.get(w-1);
+                    if(buttonActions().containsKey(hit))buttonActions().get(hit).run();else speakMode(hit,true,false);}});}break;
+        case 31: infoDlg("بطارية الجوالين",MoreImprovements.batteryWarning(batteryHere(),
+            MoreImprovements.parseBattery(receiverStatus))+"\nهذا الجوال: "+batteryHere()+"٪ — المستقبل: "+receiverStatus
+            +"\n"+MoreImprovements.heatAdvice(tempHere()));break;
+        case 32: case 71: saverMode=!saverMode;saveUiPrefs();
+            if(saverMode){perfMode="خفيف";try{scene.put("bgAnim","none");}catch(Exception e){}stopMusic(true);refresh();pushScene();}
+            infoDlg("توفير بيانات وبطارية",MoreImprovements.saverProfile(saverMode)+"\n"
+                +String.join("\n",MoreImprovements.BATTERY_SAVERS));break;
+        case 33: case 43: {NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+            boolean granted=nm!=null&&nm.isNotificationPolicyAccessGranted();
+            boolean active=nm!=null&&nm.getCurrentInterruptionFilter()!=NotificationManager.INTERRUPTION_FILTER_ALL;
+            String note=MoreImprovements.dndNote(granted,active);
+            chooseDlg((n==43?"لا إزعاج للمرسل":"كتم إشعارات أثناء البث")+"\n"+note,
+                new String[]{"فعّل عدم الإزعاج","أوقف عدم الإزعاج","افتح إذن أندرويد"},w->{
+                if(w==2){try{startActivity(new Intent(android.provider.Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));}catch(Exception e){toast("افتح إعدادات عدم الإزعاج يدويًا");}}
+                else if(!granted)toast("امنح الإذن من أندرويد أولًا — التطبيق لا يكتم وحده");
+                else try{nm.setInterruptionFilter(w==0?NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                    :NotificationManager.INTERRUPTION_FILTER_ALL);toast(w==0?"فُعّل عدم الإزعاج":"أُوقف عدم الإزعاج");}
+                    catch(Exception e){toast("تعذر تغيير عدم الإزعاج");}});}break;
+        case 35: case 50: {if(audienceQueue.isEmpty()){
+                inputDlg("أسئلة جمهور — سؤال في كل سطر","الصق الأسئلة","",in->{
+                    audienceQueue.addAll(MoreImprovements.parseLines(in));saveMorePrefs();
+                    if(vibrateOn)vibrate(MoreImprovements.vibrateMs("question"));
+                    toast("جُمعت "+audienceQueue.size()+" أسئلة");});break;}
+            String q=audienceQueue.remove(0);saveMorePrefs();
+            addTextRegion("❓ "+q,420,560,92,0xFF1E3A5F,"gold");
+            toast("بقي "+audienceQueue.size()+" أسئلة");}break;
+        case 36: chooseDlg("شاشة انتظار بعدّ تنازلي",new String[]{"٣٠ ثانية","٦٠ ثانية","٥ دقائق"},w->{
+            int sec=new int[]{30,60,300}[w];
+            addTextRegion(MoreImprovements.waitingText(sec),620,420,96,NAVY,"gold");startCountdown(sec);});break;
+        case 37: {String t=text.isEmpty()?"أهلًا وسهلًا بكم في بثّنا الصامت":text;
+            try{JSONObject r=region("character",290,520,500,500,t,60);
+                r.put("expr",MoreImprovements.characterExpr(t));r.put("z",regions().length());
+                regions().put(r);selected=regions().length()-1;}catch(Exception e){}
+            refresh();speakMode(t,true,true);
+            toast("شخصية متحركة تتكلم بصوت اصطناعي دون وجه حقيقي");}break;
+        case 38: {String[] parts=MoreImprovements.cardParts(text);
+            applyCardScene(parts[0],parts[1],MoreImprovements.cardBg(text));}break;
+        case 39: inputDlg("إبراز اسم مشاهد","اسم المشاهد",text,name->{
+            addTextRegion(MoreImprovements.viewerHighlight(name,true),620,360,110,0xFF14532D,"gold");
+            playAssetSound("success.ogg",false,true);});break;
+        case 40: chooseDlg("مؤثرات صوتية خفيفة",MoreImprovements.EFFECT_LABELS,
+            w->playAssetSound(MoreImprovements.EFFECT_FILES[w],false,true));break;
+        case 42: infoDlg("تذكير فقرات",MoreImprovements.segmentReminder(segmentsDone));break;
+        case 44: vibrateOn=!vibrateOn;saveUiPrefs();
+            toast(vibrateOn?"اهتزاز خفيف عند سؤال أو انقطاع: مفعّل":"الاهتزاز موقف");
+            if(vibrateOn)vibrate(MoreImprovements.vibrateMs("question"));break;
+        case 45: chooseDlg("ألوان واجهة محفوظة",MoreImprovements.THEME_LABELS,w->{themeIdx=w;saveUiPrefs();
+            if(role==Role.NONE)showHome();else if(panel!=null)buildPanel();});break;
+        case 46: autoFontOn=!autoFontOn;saveUiPrefs();{JSONObject s=sel();
+            if(s!=null)try{s.put("size",MoreImprovements.autoFontSize(s.optString("text")));}catch(Exception e){}
+            refresh();pushScene();toast(autoFontOn?"خط أكبر تلقائيًا بحسب طول النص: مفعّل":"الخط التلقائي موقف");}break;
+        case 47: {boolean hasImg=false;for(int i=0;i<regions().length();i++)
+                if(!regions().optJSONObject(i).optString("img").isEmpty())hasImg=true;
+            String t=text.isEmpty()?"أهلًا بكم في بثّنا الصامت":text;
+            addTextRegion(t,1420,300,MoreImprovements.autoFontSize(t),0xAA0B1F3A,"gold");
+            if(avOffsetSec>0){speakMode(t,false,true);ui.postDelayed(this::pushScene,avOffsetSec*1000L);}
+            else if(avOffsetSec<0){pushScene();ui.postDelayed(()->speakMode(t,false,true),-avOffsetSec*1000L);}
+            else speakMode(t,false,true);
+            toast(MoreImprovements.combinedNote(hasImg,true,true));}break;
+        case 48: if(lastShownText.isEmpty()){pushScene();toast("كُرر آخر مشهد");}
+            else speakMode(lastShownText,true,true);break;
+        case 49: chooseDlg("مساعد عبارات حسب الموضوع قبل البدء",MoreImprovements.TOPICS,w->{
+            List<String> ps=MoreImprovements.topicPhrases(MoreImprovements.TOPICS[w]);
+            chooseDlg("عبارات "+MoreImprovements.TOPICS[w]+" — راجع قبل العرض",ps.toArray(new String[0]),
+                x->speakMode(ps.get(x),true,false));});break;
+        case 51: applyCardScene("أهلًا بالجدد 🌟","تابعوا الحساب واكتبوا من أين تتابعوننا",0xFF14532D);break;
+        case 52: {String[] opts={MoreImprovements.goalProgress(goalName,goalDone,goalTarget),
+                "زد التقدم واحدًا","حدد هدفًا جديدًا"};
+            chooseDlg("أهداف بث — للمرسل فقط لا تظهر للمشاهدين",opts,w->{
+                if(w==1){goalDone++;saveMorePrefs();toast(MoreImprovements.goalProgress(goalName,goalDone,goalTarget));}
+                else if(w==2)inputDlg("هدف جديد: الاسم|العدد","مثال: متابعون|١٠٠","",in->{
+                    String[] p=in.split("\\|");goalName=p[0].trim();goalDone=0;
+                    try{goalTarget=Integer.parseInt(p.length>1?p[1].trim().replaceAll("[^0-9]",""):"10");}catch(Exception e){goalTarget=10;}
+                    saveMorePrefs();toast(MoreImprovements.goalProgress(goalName,goalDone,goalTarget));});});}break;
+        case 53: infoDlg("طول الصمت",MoreImprovements.silenceAdvice(System.currentTimeMillis()-lastShowMs));break;
+        case 54: {String[] opts={"احفظ اللحظة الحالية","اعرض أفضل اللحظات"};
+            chooseDlg("أفضل لحظات نصيًا",opts,w->{
+                if(w==0){String m=lastShownText.isEmpty()?(liveLog.isEmpty()?"لحظة بث":liveLog.get(liveLog.size()-1)):lastShownText;
+                    moments.add(m);saveMorePrefs();toast("حُفظت اللحظة");}
+                else infoDlg("أفضل اللحظات",moments.isEmpty()?"لا لحظات بعد":String.join("\n",moments));});}break;
+        case 55: {addGallery();
+            String cap=text.isEmpty()?"قصتنا اليوم":text;
+            addTextRegion(MoreImprovements.storyCaption(storyIdx,Math.max(1,audienceQueue.size()),cap),
+                1560,220,62,0xAA0B1F3A,"none");storyIdx++;
+            speakMode(cap,false,true);
+            toast("قصص صور متتابعة: أضف صورًا للمعرض وستتبدل كل ٤ ثوانٍ مع نص وصوت");}break;
+        case 56: try{scene.put("bg",0xFF14532D);scene.put("bgImg","");
+            JSONArray r=new JSONArray();
+            JSONObject draw=region("draw",40,220,1000,1250,"",60);draw.put("z",0);r.put(draw);
+            JSONObject cap=region("text",60,1520,960,240,text.isEmpty()?"سبورة الشرح: ارسم واكتب هنا":text,68);
+            cap.put("z",1);r.put(cap);scene.put("regions",r);selected=0;drawMode=true;}catch(Exception e){}
+            refresh();pushScene();toast("سبورة شرح تظهر للمشاهدين — ارسم على المعاينة");break;
+        case 57: infoDlg("مؤشر جودة اتصال",MoreImprovements.qualityDot(qualityNow())
+            +"\nزمن الرد: "+lastRtt+"\n"+MoreImprovements.reconnectAdvice(connected&&approved,TransferEngine.isValidIpv4(localIp())));break;
+        case 59: {String report=MoreImprovements.liveSummary(BroadcastImprovements.report(liveStartMs,
+                System.currentTimeMillis(),liveLog,scenesSent,phrasesShown,emergencyCount,connected&&approved),moments);
+            new AlertDialog.Builder(this).setTitle("مشاركة تقرير بث — بموافقتك فقط")
+            .setMessage(report).setPositiveButton("شارك الآن",(d,w)->{
+                Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_TEXT,report);startActivity(Intent.createChooser(i,"مشاركة تقرير البث"));})
+            .setNegativeButton("لا تشارك",null).show();}break;
+        case 60: {String t=text.isEmpty()?"أهلًا وسهلًا بكم في بثّنا الصامت":text;
+            infoDlg("سماع العبارة قبل عرضها",MoreImprovements.previewNote()+"\n\n"+t);
+            if(soundAllowedNow())speakLocal(MoreImprovements.numberWords(t));
+            else toast("مسار الصوت صامت أو طوارئ: لا سماع الآن");}break;
+        case 61: {String t=MoreImprovements.numberWords(text.isEmpty()?"أهلًا بكم، كيف الحال؟ نبدأ الآن":text);
+            infoDlg("نطق أوضح بوقفات طبيعية",MoreImprovements.speechPauses(t)
+                +"\n\nجمل: "+MoreImprovements.speechChunks(t).size());
+            speakMode(t,true,true);}break;
+        case 63: {String t=MoreImprovements.tashkeel(text);
+            if(textInput!=null)textInput.setText(t);
+            chooseDlg("تشكيل جزئي بقاموس وخطوط عرض أجمل",new String[]{"Cairo","Almarai","Amiri Bold","Aref Ruqaa","El Messiri","Scheherazade"},
+            w->{JSONObject s=sel();if(s!=null)try{s.put("font",MoreImprovements.DISPLAY_FONTS[w]);
+                s.put("text",t);s.put("size",MoreImprovements.autoFontSize(t));}catch(Exception e){}
+                refresh();pushScene();toast("تشكيل جزئي لا كامل لكل كلمة");});}break;
+        case 64: {JSONObject s=sel();
+            if(s==null||s.optString("img").isEmpty()){toast("اختر منطقة صورة فيها صورة أولًا");break;}
+            String[] opts=new String[MoreImprovements.IMAGE_FILTERS.length+2];
+            opts[0]="قص مربع";opts[1]="تكبير الصورة";
+            System.arraycopy(MoreImprovements.IMAGE_FILTERS,0,opts,2,MoreImprovements.IMAGE_FILTERS.length);
+            chooseDlg("قص وتكبير وفلتر صورة بضغطة",opts,w->{
+                if(w==0)processImage(false);
+                else if(w==1){float z=1f;try{z=(float)s.optDouble("zoom",1);}catch(Exception e){}
+                    float nz=MoreImprovements.nextZoom(z);
+                    try{s.put("zoom",nz);s.put("w",clamp((int)(960*nz),100,STAGE_W));s.put("h",clamp((int)(900*nz),100,STAGE_H));}catch(Exception e){}
+                    refresh();pushScene();toast("تكبير ×"+nz);}
+                else{try{s.put("filter",MoreImprovements.IMAGE_FILTERS[w-2]);}catch(Exception e){}
+                    refresh();pushScene();toast("فلتر: "+MoreImprovements.IMAGE_FILTERS[w-2]
+                        +" (يُحفظ مع المشهد؛ تطبيقه البصري الكامل جزئي)");}});}break;
+        case 65: {String ip=getPreferences(MODE_PRIVATE).getString("lastIp","");
+            infoDlg("تذكّر الجوال الثاني",MoreImprovements.rememberedPeer(ip)
+                +"\nعند عودته بنفس الشبكة يبحث عنه المستقبل وحده ويقترن بالجلسة.");
+            if(role==Role.RECEIVER)retryConnect();}break;
+        case 67: {JSONObject all=savedScenes();List<String> names=new ArrayList<>();
+            Iterator<String> it=all.keys();while(it.hasNext())names.add(it.next());
+            if(names.isEmpty()){toast("احفظ مشهدًا أولًا ثم انسخه");break;}
+            chooseDlg("نسخ مشهد وتعديله",names.toArray(new String[0]),w->{
+                try{all.put(MoreImprovements.copySceneName(names.get(w)),all.optString(names.get(w)));
+                    getPreferences(MODE_PRIVATE).edit().putString("savedScenes",all.toString()).apply();
+                    toast("نُسخ المشهد — افتح النسخة وعدّلها");}catch(Exception e){}});}break;
+        case 68: {List<String> qs=new ArrayList<>();
+            try{JSONArray arr=quiz().optJSONArray("questions");
+                if(arr!=null)for(int i=0;i<arr.length();i++)qs.add(arr.optJSONObject(i).optString("q"));}catch(Exception e){}
+            if(qs.isEmpty())qs.addAll(audienceQueue);
+            List<String> vis=MoreImprovements.visibleQuestions(qs,answeredQ,true);
+            if(vis.isEmpty()){toast("لا أسئلة غير مجابة");break;}
+            chooseDlg("أسئلة مرتبة — المجاب مخفي، اضغط للإجابة والعرض",vis.toArray(new String[0]),w->{
+                answeredQ.add(qs.indexOf(vis.get(w)));
+                addTextRegion("❓ "+vis.get(w),420,560,92,0xFF1E3A5F,"gold");});}break;
+        case 69: {List<Integer> rtts=new ArrayList<>();
+            for(String x:rttSamples)try{rtts.add(Integer.parseInt(x));}catch(Exception e){}
+            infoDlg("رسم جودة اتصال في التقرير",MoreImprovements.qualityChart(rtts)
+                +"\nالجودة الآن: "+MoreImprovements.qualityDot(qualityNow()));}break;
+        case 72: case 96: infoDlg(n==96?"كل شيء جاهز":"فحص سريع قبل البث",
+            (n==96?MoreImprovements.allReady(connected&&approved,soundAllowedNow(),videoPrepared,batteryHere())
+                :MoreImprovements.quickCheck(connected&&approved,batteryHere(),
+                    MoreImprovements.parseBattery(receiverStatus),regions().length()>0))
+            +"\nالجودة: "+MoreImprovements.qualityDot(qualityNow())
+            +"\n"+MoreImprovements.heatAdvice(tempHere()));break;
+        case 73: {boolean hasImg=false;for(int i=0;i<regions().length();i++)
+                if(!regions().optJSONObject(i).optString("img").isEmpty())hasImg=true;
+            String t=text.isEmpty()?"أهلًا بكم في بثّنا الصامت":text;final boolean hi=hasImg;
+            new AlertDialog.Builder(this).setTitle("معاينة صوت وصورة معًا قبل الإرسال")
+            .setMessage(MoreImprovements.previewSummary(t,hi,true))
+            .setPositiveButton("اعرض الآن",(d,w)->speakMode(t,true,true))
+            .setNeutralButton("اسمع فقط",(d,w)->{if(soundAllowedNow())speakLocal(t);})
+            .setNegativeButton("إلغاء",null).show();}break;
+        case 74: undoScene();toast(MoreImprovements.undoNote(!undoStack.isEmpty(),!redoStack.isEmpty()));break;
+        case 75: redoScene();toast(MoreImprovements.undoNote(!undoStack.isEmpty(),!redoStack.isEmpty()));break;
+        case 77: {String lvl=MoreImprovements.alertLevel(connected&&approved,batteryHere());
+            if(status!=null)status.setBackgroundColor(MoreImprovements.alertColor(lvl));
+            infoDlg("ألوان تنبيه","الحالة: "+("red".equals(lvl)?"🔴 أحمر — عالج الاتصال أو البطارية"
+                :"yellow".equals(lvl)?"🟡 أصفر — انتبه للبطارية":"🟢 أخضر — كل شيء مقبول"));}break;
+        case 78: infoDlg("شرح قصير لكل قسم",MoreImprovements.sectionExplain(controlSection)
+            +"\n\n"+String.join("\n",MoreImprovements.SECTION_MAP));break;
+        case 79: oneHand=!oneHand;biggerButtons=oneHand;saveUiPrefs();
+            if(panel!=null)buildPanel();toast(MoreImprovements.oneHandNote(oneHand));break;
+        case 80: {boolean keep=(getWindow().getAttributes().flags&WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)!=0;
+            if(keep)getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            toast(keep?"قد تنطفئ الشاشة الآن":"منع إطفاء الشاشة أثناء البث مفعّل");}break;
+        case 81: chooseDlg("سطوع عرض ثابت",new String[]{"هادئ ٤٠٪","متوسط ٧٠٪","عالٍ ١٠٠٪"},w->{
+            float b=MoreImprovements.clampBrightness(new float[]{0.4f,0.7f,1f}[w]);
+            WindowManager.LayoutParams lp=getWindow().getAttributes();lp.screenBrightness=b;
+            getWindow().setAttributes(lp);toast("سطوع ثابت "+Math.round(b*100)+"٪ على هذا الجوال");});break;
+        case 82: lastAutosaveMs=0;toast("حفظ تلقائي كل دقيقة مفعّل — آخر مشهد يُستعاد بعد إغلاق مفاجئ");break;
+        case 83: moreAction(22);break;
+        case 84: infoDlg("اختبار سريع صوت وفيديو ونص",MoreImprovements.quickAvTest(connected&&approved,!text.isEmpty()));
+            addTextRegion("اختبار WALIBRA ✓ نص وصوت وفيديو",620,360,96,0xFF14532D,"gold");
+            if(soundAllowedNow())tone();break;
+        case 85: {boolean active=mediaSession!=null;
+            chooseDlg("ساعة وسماعة بلوتوث\n"+MoreImprovements.bluetoothNote(active),
+            new String[]{"فعّل جلسة الوسائط","أوقفها"},w->{
+                if(w==0)setupMediaSession();else stopMediaSession();});}break;
+        case 86: addTextRegion(MoreImprovements.clockDateText(new Date()),120,300,84,0xAA0B1F3A,"none");
+            try{JSONObject r=region("clock",60,430,960,180,"",90);r.put("z",regions().length());regions().put(r);}catch(Exception e){}
+            refresh();pushScene();break;
+        case 87: inputDlg("عدّاد مشاهدة يدخله وليد","عدد المشاهدين الآن","",in->{
+            int cnt=0;try{cnt=Integer.parseInt(in.replaceAll("[^0-9]",""));}catch(Exception e){}
+            addTextRegion(MoreImprovements.viewerCountText(cnt),120,180,72,0xAA0B1F3A,"none");});break;
+        case 88: senderAlert=!senderAlert;saveMorePrefs();toast(MoreImprovements.senderAlertNote(senderAlert));break;
+        case 89: try{scene.put("lock",true);scene.put("hideControl",true);}catch(Exception e){}
+            if(status!=null&&role==Role.RECEIVER)status.setVisibility(View.GONE);
+            refresh();pushScene();toast("إخفاء تحكم من شاشة العرض نهائيًا — الفتح بضغط مطوّل على المستقبل");break;
+        case 90: try{scene.put("lockRotation",!scene.optBoolean("lockRotation"));}catch(Exception e){}
+            if(scene.optBoolean("lockRotation"))
+                setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            else setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            pushScene();toast(MoreImprovements.cleanDisplayNote(scene.optBoolean("lock"),scene.optBoolean("lockRotation")));break;
+        case 92: infoDlg("سجل أخطاء واضح",MoreImprovements.errorLog(errorLog));break;
+        case 93: beginnerMode=!beginnerMode;saveMorePrefs();
+            toast(MoreImprovements.modeNote(beginnerMode));
+            if(panel!=null)buildPanel();break;
+        case 94: inputDlg("تذكير موعد بث: الموعد|الموضوع","مثال: اليوم ٩ مساءً|درس", "",in->{
+            String[] p=in.split("\\|");
+            String rem=MoreImprovements.liveReminder(p[0],p.length>1?p[1]:"");
+            getPreferences(MODE_PRIVATE).edit().putString("liveReminder",rem).apply();
+            infoDlg("تذكير موعد بث",rem);});break;
+        case 95: chooseDlg("مكتبة أصوات تنبيه",MoreImprovements.ALERT_LABELS,
+            w->playAssetSound(MoreImprovements.ALERT_SOUNDS[w],false,true));break;
+        default: toast("تحسين "+n+" داخل القائمة");break;
+        }
+    }
+    void setupMediaSession(){
+        try{android.media.session.MediaSession ms=new android.media.session.MediaSession(this,"WALIBRA");
+            ms.setCallback(new android.media.session.MediaSession.Callback(){
+                @Override public boolean onMediaButtonEvent(Intent intent){
+                    KeyEvent ke=intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if(ke!=null&&ke.getAction()==KeyEvent.ACTION_DOWN){
+                        int code=ke.getKeyCode();
+                        if(code==KeyEvent.KEYCODE_MEDIA_NEXT||code==KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)playlistNext();
+                        else if(code==KeyEvent.KEYCODE_MEDIA_PREVIOUS)toggleGate("emergency");
+                        return true;}
+                    return super.onMediaButtonEvent(intent);}
+                @Override public void onPlay(){playlistNext();}
+                @Override public void onPause(){toggleGate("break");}
+                @Override public void onSkipToNext(){playlistNext();}
+            });
+            ms.setActive(true);mediaSession=ms;
+            toast("جلسة وسائط نشطة: أزرار السماعة/الساعة المقترنة قد تصل بحسب أندرويد");
+        }catch(Exception e){toast("تعذر تفعيل جلسة الوسائط على هذا الجهاز");logError("جلسة وسائط فاشلة");}}
+    void stopMediaSession(){try{if(mediaSession!=null){
+        ((android.media.session.MediaSession)mediaSession).setActive(false);
+        ((android.media.session.MediaSession)mediaSession).release();mediaSession=null;}}catch(Exception e){}
+        toast("أُوقفت جلسة الوسائط");}
+
+
 }

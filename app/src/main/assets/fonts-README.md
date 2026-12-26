@@ -49,3 +49,23 @@
 آلة كاتبة، كورير، سيريف، سانس، خط يد، عفوي، آلة عريضة، سيريف مائل، خفيف، ضيّق، متوسط، أسود، نحيف، كابس صغيرة، كورير عريض، سانس مائل.
 
 الرخص الكاملة في مجلد licenses. خطوط Google Fonts تحت SIL OFL 1.1 ولا تُباع وحدها؛ أبقِ ملفات الرخصة مع أي إعادة توزيع.
+
+## مصادر ونصوص الرخص والتحقق (25 ديسمبر 2026)
+- المصدر والحجم لكل خط في `fonts-manifest.json`: الـ35 خط OFL لكلٍّ
+  منها URL من google/fonts، والـ4 خطوط الأولى مصدرها المسجل
+  «bundled in Typewriter Studio» بلا URL في المشروع، فتُستعاد بنسخها
+  من حزمة Typewriter Studio الأصلية لا بتنزيل موثق هنا.
+- نصوص الرخص في `licenses/`: ‏34 ملف `*-OFL.txt` للـ35 خط OFL
+  (Amiri-Regular وAmiri-Bold يشتركان في `amiri-OFL.txt`)، و
+  `DejaVu-LICENSE.txt` لخطَّي DejaVu. **ناقص صراحة**: النص الكامل
+  لـGPL v3 واستثناء تضمين الخط لخطَّي FreeSerif/FreeMono غير موجود
+  في المشروع؛ انظر `licenses/GNU-FREEFONT-LICENSE-TEXT-MISSING.txt`
+  ولا تعِد توزيعهما علنًا قبل إضافة النص الأصلي من مصدر GNU FreeFont.
+- الجرد الكامل (كل خط: مصدره ورخصته وملف نصها وحجمه وبصمة SHA-256)
+  في `licenses/ASSET-LICENSE-INVENTORY.txt`. ملحوظة: سطر
+  «downloadFonts Gradle task» في `licenses/README-bundled-licenses.txt`
+  قديم وباطل؛ لا Gradle في المشروع ولا تنزيل خطوط وقت البناء.
+- الخطوط ثنائيات غير مولّدة وغير موجودة في مستودع git الحالي؛
+  `python3 tools/verify_assets.py` يتحقق من الـ39 كلها (اسم وحجم
+  وبصمة) ويفشل بصوت عالٍ عند غياب أيٍّ منها، وCI لا يبني APK كاملًا
+  بدونها بدل APK ناقص صامت.

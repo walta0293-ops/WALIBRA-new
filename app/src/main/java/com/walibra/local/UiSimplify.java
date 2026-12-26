@@ -216,8 +216,8 @@ public final class UiSimplify {
     }
 
     // ---- شاشة واحدة: شريط علوي، معاينة، تنقل سفلي ثابت ----
-    public static final String[] BOTTOM_NAV_KEYS = {"prepare", "text", "video", "image", "more"};
-    public static final String[] BOTTOM_NAV_LABELS = {"التجهيز", "نصوص", "فيديو وصوت", "صور", "المزيد"};
+    public static final String[] BOTTOM_NAV_KEYS = {"text", "video", "image", "more"};
+    public static final String[] BOTTOM_NAV_LABELS = {"النصوص", "الفيديو والصوت", "الصور", "المزيد"};
     /** خيارات زر الإزالة الأحمر: منفصلة لكل عنصر، والكل وحده. */
     public static final String[][] REMOVAL_OPTIONS = {
         {"إزالة النص وحده", "text"}, {"إزالة الفيديو وحده", "video"},

@@ -103,9 +103,10 @@ public class UiSimplifyTest {
 
 
         // شاشة واحدة: تنقل سفلي ثابت وإزالة حمراء منفصلة.
-        check("تنقل سفلي خمسة", UiSimplify.BOTTOM_NAV_KEYS.length == 5
-                && UiSimplify.BOTTOM_NAV_LABELS[1].equals("نصوص")
-                && UiSimplify.BOTTOM_NAV_LABELS[2].equals("فيديو وصوت"));
+        check("تنقل سفلي أربعة هادئ", UiSimplify.BOTTOM_NAV_KEYS.length == 4
+                && UiSimplify.BOTTOM_NAV_LABELS[0].equals("النصوص")
+                && UiSimplify.BOTTOM_NAV_LABELS[1].equals("الفيديو والصوت")
+                && UiSimplify.BOTTOM_NAV_LABELS[3].equals("المزيد"));
         check("إزالة منفصلة كاملة", UiSimplify.REMOVAL_OPTIONS.length == 7
                 && UiSimplify.REMOVAL_OPTIONS[6][1].equals("all"));
         // أحجام جاهزة داخل المسرح.

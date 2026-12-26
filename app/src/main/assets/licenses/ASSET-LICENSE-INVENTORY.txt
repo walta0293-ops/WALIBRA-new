@@ -1,0 +1,315 @@
+WALIBRA asset license inventory / جرد تراخيص أصول WALIBRA
+Compiled 2026-12-25 from data recorded inside this project only
+(assets/fonts-manifest.json, assets/fonts-README.md, the license
+texts in this folder, tools/generate_assets.py,
+tools/generate_bundled_assets.py, assets/ASSETS-README.md,
+assets/BUNDLED-ASSETS-AR.md). Nothing below invents a license:
+anything not recorded in the project is marked UNKNOWN/MISSING.
+
+CORRECTION to README-bundled-licenses.txt in this folder: its line
+'Fonts downloaded at build time by the downloadFonts Gradle task'
+is stale. This project has no Gradle and no downloadFonts task;
+build.sh and CI do not download fonts. The 39 fonts are pre-
+bundled binary files under assets/fonts/ (see sources below).
+
+========================================================================
+1) FONTS - 39 files under assets/fonts/
+========================================================================
+35 fonts are SIL OFL 1.1 from google/fonts (per-font URL below);
+their full OFL texts are the 34 *-OFL.txt files in this folder
+(Amiri-Regular.ttf and Amiri-Bold.ttf share amiri-OFL.txt).
+2 DejaVu fonts use the DejaVu/Bitstream Vera free license
+(DejaVu-LICENSE.txt). 2 GNU FreeFont fonts are recorded as
+GPL v3 with font-embedding exception, but the full license text
+is NOT present in this project - see the MISSING marker file.
+Keep every license text with any redistribution; OFL fonts must
+not be sold by themselves.
+
+1. DejaVuSansMono.ttf
+   name (ar/en): آلة كاتبة عربية / DejaVu Sans Mono
+   license (as recorded): DejaVu/Bitstream Vera free license
+   license text file: DejaVu-LICENSE.txt
+   source (as recorded): bundled in Typewriter Studio
+   bytes: 343140  sha256: c805f9436dbc268644c1d9584f01a601a653e028e08fd74b9b949f6cf8304d88
+2. DejaVuSans.ttf
+   name (ar/en): ديجافو سانس / DejaVu Sans
+   license (as recorded): DejaVu/Bitstream Vera free license
+   license text file: DejaVu-LICENSE.txt
+   source (as recorded): bundled in Typewriter Studio
+   bytes: 759720  sha256: ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280
+3. FreeSerif.ttf
+   name (ar/en): نسخ كلاسيكي / FreeSerif
+   license (as recorded): GNU GPL v3 with font-embedding exception (GNU FreeFont)
+   license text file: MISSING - see GNU-FREEFONT-LICENSE-TEXT-MISSING.txt
+   source (as recorded): bundled in Typewriter Studio
+   bytes: 3686360  sha256: c57bf5de095af4e070c2acb5bce634316409ed4203b5098f4fdadb691dc7b3d2
+4. FreeMono.ttf
+   name (ar/en): فري مونو / FreeMono
+   license (as recorded): GNU GPL v3 with font-embedding exception (GNU FreeFont)
+   license text file: MISSING - see GNU-FREEFONT-LICENSE-TEXT-MISSING.txt
+   source (as recorded): bundled in Typewriter Studio
+   bytes: 1126964  sha256: 9691040d4d89266db211cd9da1094cf1991beaaf5e01cc752bc1dab84d483534
+5. ReemKufi.ttf
+   name (ar/en): كوفي · ريم / Kufi · Reem
+   license (as recorded): SIL OFL 1.1
+   license text file: reemkufi-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/reemkufi/ReemKufi%5Bwght%5D.ttf
+   bytes: 127152  sha256: 33ead1986cd48c138c4d906c9e5a6341877268461f97623409a2014de1cd4aa4
+6. NotoKufiArabic.ttf
+   name (ar/en): كوفي · نوتو / Kufi · Noto
+   license (as recorded): SIL OFL 1.1
+   license text file: notokufiarabic-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/notokufiarabic/NotoKufiArabic%5Bwght%5D.ttf
+   bytes: 434204  sha256: 494f6b61469d7a02a2d63f0fc4930bb007388d8cfe551de5eb98354e100889f3
+7. AmiriQuran.ttf
+   name (ar/en): عثماني · أميري قرآن / Uthmani · Amiri Quran
+   license (as recorded): SIL OFL 1.1
+   license text file: amiriquran-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/amiriquran/AmiriQuran-Regular.ttf
+   bytes: 136920  sha256: e2a47644762d16bdfb6d33e0d8db8c6ff30beae84150ef5a705316bbd829455c
+8. ScheherazadeNew.ttf
+   name (ar/en): عثماني · شهرزاد / Uthmani · Scheherazade
+   license (as recorded): SIL OFL 1.1
+   license text file: scheherazadenew-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/scheherazadenew/ScheherazadeNew-Regular.ttf
+   bytes: 331504  sha256: 794bac8dc9e83d1d620bc471ea694f5f31d0965ce8006490a79dfc51a2d283b3
+9. NotoNaskhArabic.ttf
+   name (ar/en): نسخ · نوتو / Naskh · Noto
+   license (as recorded): SIL OFL 1.1
+   license text file: notonaskharabic-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf
+   bytes: 307592  sha256: 67b5a525a661b607971fbd3f96a81b89d3a768e74534fca84f18ac97e6fab72f
+10. Amiri-Regular.ttf
+   name (ar/en): نسخ · أميري / Naskh · Amiri
+   license (as recorded): SIL OFL 1.1
+   license text file: amiri-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf
+   bytes: 431116  sha256: ab391c4147d054c48976e98322ad0eefe1427aa0e0502a12a4c75d80a70cfcd7
+11. Amiri-Bold.ttf
+   name (ar/en): نسخ · أميري عريض / Naskh · Amiri Bold
+   license (as recorded): SIL OFL 1.1
+   license text file: amiri-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf
+   bytes: 413480  sha256: cfccb794268e7d573d857e6d6a67f89cf8a053e8ffd85dfa0c8ec1bb36fc4827
+12. Lateef-Regular.ttf
+   name (ar/en): نسخ · لطيف / Naskh · Lateef
+   license (as recorded): SIL OFL 1.1
+   license text file: lateef-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/lateef/Lateef-Regular.ttf
+   bytes: 241092  sha256: fcbd9e0227a4d7238880defa5fd74c012d69351150709e559a8577446145c2fc
+13. Harmattan-Regular.ttf
+   name (ar/en): نسخ · هرمتان / Naskh · Harmattan
+   license (as recorded): SIL OFL 1.1
+   license text file: harmattan-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/harmattan/Harmattan-Regular.ttf
+   bytes: 573500  sha256: 5fbaafc51ad21663729b168afaff5f28d3e3087f1fc736ada32d7cd99674c0e0
+14. MarkaziText.ttf
+   name (ar/en): نسخ · مركزي / Naskh · Markazi
+   license (as recorded): SIL OFL 1.1
+   license text file: markazitext-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/markazitext/MarkaziText%5Bwght%5D.ttf
+   bytes: 296896  sha256: 424b7331681160ff2a4b209bfc356ea9564d429a7daea43ee4dc28de8ff4f9fe
+15. ArefRuqaa-Regular.ttf
+   name (ar/en): رقعة · عارف / Ruqaa · Aref
+   license (as recorded): SIL OFL 1.1
+   license text file: arefruqaa-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/arefruqaa/ArefRuqaa-Regular.ttf
+   bytes: 110696  sha256: ceb786d83ba92f35e96efcd8623c2858d288e0c543c8761ba35b1020989464f9
+16. Mirza-Regular.ttf
+   name (ar/en): ثلث (قريب) · ميرزا / Thuluth-like · Mirza
+   license (as recorded): SIL OFL 1.1
+   license text file: mirza-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/mirza/Mirza-Regular.ttf
+   bytes: 177820  sha256: 5b1ac6cb285ca3492e313a53d5252b9784bf7607f2835a2d44cb3cbad0168539
+17. Katibeh-Regular.ttf
+   name (ar/en): ديواني (قريب) · كاتبة / Diwani-like · Katibeh
+   license (as recorded): SIL OFL 1.1
+   license text file: katibeh-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/katibeh/Katibeh-Regular.ttf
+   bytes: 189124  sha256: 334eeadb58eb442734fe7dea87412cbbd8c3fd00294252723aadf19a850cf11f
+18. Rakkas-Regular.ttf
+   name (ar/en): ديواني جلي (قريب) · رقّاص / Jali Diwani-like · Rakkas
+   license (as recorded): SIL OFL 1.1
+   license text file: rakkas-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/rakkas/Rakkas-Regular.ttf
+   bytes: 146824  sha256: 54278882e4774c14d50c3b555f127d0fe586366d5b787316ebbcbd8108829e60
+19. Vibes-Regular.ttf
+   name (ar/en): طغراء وإجازة (قريب) · فايبز / Tughra / Ijaza-like · Vibes
+   license (as recorded): SIL OFL 1.1
+   license text file: vibes-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/vibes/Vibes-Regular.ttf
+   bytes: 78412  sha256: 297d9c8499e7383ac7675932741625ab12d9bb3abd1c31d2659b385d965a7ab7
+20. NotoNastaliqUrdu.ttf
+   name (ar/en): تعليق · نوتو نستعليق / Taliq · Noto Nastaliq
+   license (as recorded): SIL OFL 1.1
+   license text file: notonastaliqurdu-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/notonastaliqurdu/NotoNastaliqUrdu%5Bwght%5D.ttf
+   bytes: 690304  sha256: 98a4787f34eb6fde57fb9a1121a8f216301196ab0da98ea110cad581be8abbcd
+21. Gulzar-Regular.ttf
+   name (ar/en): نستعليق · گلزار / Nastaliq · Gulzar
+   license (as recorded): SIL OFL 1.1
+   license text file: gulzar-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/gulzar/Gulzar-Regular.ttf
+   bytes: 963496  sha256: 246337973ac64e8b70fe611405dcf32a395a8885c4497dc45dbc4975d3ac0831
+22. Kufam.ttf
+   name (ar/en): كوفي · كوفام / Kufi · Kufam
+   license (as recorded): SIL OFL 1.1
+   license text file: kufam-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/kufam/Kufam%5Bwght%5D.ttf
+   bytes: 428544  sha256: f17a89b518c833de289598d0662bb9a07d09cc7d75b7079a15f1305f624bbcda
+23. ReemKufiFun.ttf
+   name (ar/en): كوفي · ريم فن / Kufi · Reem Fun
+   license (as recorded): SIL OFL 1.1
+   license text file: reemkufifun-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/reemkufifun/ReemKufiFun%5Bwght%5D.ttf
+   bytes: 176328  sha256: d1342cebd08afc04a51bf9a28e5ac6a8299c5716c47df9b7ea27f94653aaa40f
+24. Blaka-Regular.ttf
+   name (ar/en): كوفي زخرفي · بلاكا / Kufi deco · Blaka
+   license (as recorded): SIL OFL 1.1
+   license text file: blaka-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/blaka/Blaka-Regular.ttf
+   bytes: 58104  sha256: 5cd0ff67dcfbc371c6450afffe10f6e7027ffada0c31f436beb8865e57b781a3
+25. Lalezar-Regular.ttf
+   name (ar/en): حر · لاليزار / Free · Lalezar
+   license (as recorded): SIL OFL 1.1
+   license text file: lalezar-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/lalezar/Lalezar-Regular.ttf
+   bytes: 290016  sha256: 7b80807bc831f141de0f7dcf6816412bf0c548968d548c5156ca388733390ea9
+26. Jomhuria-Regular.ttf
+   name (ar/en): حر · جمهورية / Free · Jomhuria
+   license (as recorded): SIL OFL 1.1
+   license text file: jomhuria-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/jomhuria/Jomhuria-Regular.ttf
+   bytes: 172276  sha256: 17b4b0453acdaafb940a8be8acccc968713e223e5d03942347f6562ca3b1dec3
+27. Lemonada.ttf
+   name (ar/en): حر · ليمونادا / Free · Lemonada
+   license (as recorded): SIL OFL 1.1
+   license text file: lemonada-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/lemonada/Lemonada%5Bwght%5D.ttf
+   bytes: 189204  sha256: 84134e9e1da7d593839073157980a4d38296d2be10b61469a8f3169204959ad9
+28. Marhey.ttf
+   name (ar/en): حر · مرحى / Free · Marhey
+   license (as recorded): SIL OFL 1.1
+   license text file: marhey-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/marhey/Marhey%5Bwght%5D.ttf
+   bytes: 198704  sha256: 19c30686157ec965797fae8c8feb7bb142b082217227562d1a809c067df447e9
+29. ElMessiri.ttf
+   name (ar/en): حر · المسيري / Free · El Messiri
+   license (as recorded): SIL OFL 1.1
+   license text file: elmessiri-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/elmessiri/ElMessiri%5Bwght%5D.ttf
+   bytes: 138664  sha256: 5d58d5259d2accccba39cffe12e1226e88b6afc5150e3605eb2a9c2fe06ccab0
+30. Cairo.ttf
+   name (ar/en): القاهرة / Cairo
+   license (as recorded): SIL OFL 1.1
+   license text file: cairo-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf
+   bytes: 599548  sha256: 667c987182391c91f4e57a2f455b1794fb5e3ee6ca4ef3383e86bb690fa9c964
+31. Tajawal-Regular.ttf
+   name (ar/en): تجوّل / Tajawal
+   license (as recorded): SIL OFL 1.1
+   license text file: tajawal-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/tajawal/Tajawal-Regular.ttf
+   bytes: 60364  sha256: 6882892da3e03527d5db2bbab3b48bde6ef2e878a43f522d1a4eebda90010a19
+32. Almarai-Regular.ttf
+   name (ar/en): المراعي / Almarai
+   license (as recorded): SIL OFL 1.1
+   license text file: almarai-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/almarai/Almarai-Regular.ttf
+   bytes: 152824  sha256: 5b5cad33c8e5922083728d271cdcda91f96ba291f1307eccc4f4ef732dc19622
+33. Changa.ttf
+   name (ar/en): تشانغا / Changa
+   license (as recorded): SIL OFL 1.1
+   license text file: changa-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/changa/Changa%5Bwght%5D.ttf
+   bytes: 132140  sha256: 7c4f7a14d4b70ac8816ea8df3a0b127aee4c5f5af7239aca2afecc84ddc7f4d3
+34. Mada.ttf
+   name (ar/en): مدى / Mada
+   license (as recorded): SIL OFL 1.1
+   license text file: mada-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/mada/Mada%5Bwght%5D.ttf
+   bytes: 181408  sha256: bf4d193ee78cea2fd8bdc9e64e5cb7e8a19ff76ab74f97a9a4a0e80f8f4cefde
+35. NotoSansArabic.ttf
+   name (ar/en): نوتو سانس عربي / Noto Sans Arabic
+   license (as recorded): SIL OFL 1.1
+   license text file: notosansarabic-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf
+   bytes: 844676  sha256: 63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e
+36. IBMPlexSansArabic-Regular.ttf
+   name (ar/en): آي بي إم بلكس / IBM Plex Arabic
+   license (as recorded): SIL OFL 1.1
+   license text file: ibmplexsansarabic-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf
+   bytes: 235924  sha256: 6f611412270a132bbac838da9259d4c68569b4175f3b3b8fa3fa36a30b56dab9
+37. BalooBhaijaan2.ttf
+   name (ar/en): حر · بالو / Free · Baloo Bhaijaan
+   license (as recorded): SIL OFL 1.1
+   license text file: baloobhaijaan2-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/baloobhaijaan2/BalooBhaijaan2%5Bwght%5D.ttf
+   bytes: 285508  sha256: 3e9f07fbc796c0ddcb3e6e0aa26f9c86741d9f5b7f5cb72f4ed3c06e55a19336
+38. Alexandria.ttf
+   name (ar/en): الإسكندرية / Alexandria
+   license (as recorded): SIL OFL 1.1
+   license text file: alexandria-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/alexandria/Alexandria%5Bwght%5D.ttf
+   bytes: 332488  sha256: db8ae03b62d55a65aa4e04307878df8c00d6e5388e4800635cbe0e22b6411b64
+39. Rubik.ttf
+   name (ar/en): روبيك / Rubik Arabic
+   license (as recorded): SIL OFL 1.1
+   license text file: rubik-OFL.txt
+   source (as recorded): https://raw.githubusercontent.com/google/fonts/main/ofl/rubik/Rubik%5Bwght%5D.ttf
+   bytes: 359804  sha256: 1b3a7437ba2af80e465e773ed60c5036d1ba6ace492d89046dbcf18fb31e4e88
+
+System fonts (16 names listed in assets/fonts-README.md): no files
+are bundled; they are provided by the Android device. Their
+licenses are not recorded in this project (not redistributed).
+Imported user fonts and TTS voices likewise come from the device/
+user and are not bundled or licensed by this project.
+
+========================================================================
+2) PROCEDURALLY GENERATED ASSETS - project-asserted original work
+========================================================================
+The project documents these as generated inside the project with
+no external media/rights (assets/ASSETS-README.md,
+assets/BUNDLED-ASSETS-AR.md, generator docstrings). No separate
+license grant for WALIBRA's own code/assets exists in the project
+(there is no LICENSE file), so redistribution terms for the
+project's own work are UNKNOWN / not stated - the owner must
+choose and add a license before public redistribution.
+
+- assets/backgrounds/ 40 JPG: 12 from tools/generate_assets.py
+  (01-*.jpg .. 12-*.jpg) + 28 from tools/generate_bundled_assets.py
+  (listed in assets/bundled-manifest.json).
+- assets/effects/ 12 PNG: tools/generate_bundled_assets.py.
+- assets/sounds/ 45 files: 17 OGG synthesised by
+  tools/generate_assets.py (encoded with ffmpeg/libvorbis at
+  build time) + 28 WAV synthesised by
+  tools/generate_bundled_assets.py.
+- assets/examples/ 20 Python examples and assets/library/ 4 text
+  libraries (phrases/questions/stickers/dictionary): written by
+  tools/generate_assets.py. The dictionary/phrases/questions are
+  short project-written texts; no external source is recorded.
+- assets/bundled/ 44 files (8 scenes, 12 templates, 6 quiz packs,
+  6 phrase packs, 12 Python examples, all JSON/Python text):
+  written by tools/generate_bundled_assets.py.
+- assets/bundled-manifest.json, assets/fonts-manifest.json and
+  the *-README.md files in assets/: project documentation.
+
+========================================================================
+3) OTHER BUNDLED / BUILD-TIME ITEMS
+========================================================================
+- app/src/main/res/ (launcher icon XML, colors, app name): no
+  source or license is recorded in the project; presumed project
+  work but formally UNKNOWN until the owner states it.
+- No third-party Java libraries are bundled: the app is plain
+  Java/Android APIs compiled with aapt2/javac/d8/apksigner
+  (see build.sh). Android itself, the JDK, Pillow, numpy and
+  ffmpeg are build-time tools only, are not inside the APK, and
+  their licenses are not recorded in this project.
+- Signing: debug key by default (see README-AR.md); a debug-signed
+  APK is for direct installation on the owner's phones, not a
+  store release.
+
+Verification: python3 tools/verify_assets.py checks the 39 fonts
+(names/sizes/SHA-256), the generated counts (40/12/45/20/4/112)
+and that every font above is named in this inventory.

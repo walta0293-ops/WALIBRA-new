@@ -1,0 +1,623 @@
+{
+ "version": 1,
+ "generated": "tools/generate_bundled_assets.py",
+ "note": "كل الأصول مولّدة برمجيًا داخل المشروع، دون نت ودون حقوق خارجية.",
+ "categories": {
+  "backgrounds": [
+   {
+    "label": "كحلي وذهبي — نجوم إسلامية",
+    "path": "backgrounds/navy_gold_stars.jpg",
+    "bytes": 459041
+   },
+   {
+    "label": "زمردي — أرابيسك",
+    "path": "backgrounds/emerald_arabesque.jpg",
+    "bytes": 475687
+   },
+   {
+    "label": "صحراء — كثبان عند الغروب",
+    "path": "backgrounds/desert_dunes.jpg",
+    "bytes": 355414
+   },
+   {
+    "label": "ليل — مسجد وهلال",
+    "path": "backgrounds/night_mosque.jpg",
+    "bytes": 381522
+   },
+   {
+    "label": "رمضان — فوانيس وهلال",
+    "path": "backgrounds/ramadan_lanterns.jpg",
+    "bytes": 417284
+   },
+   {
+    "label": "سديم بنفسجي — فضاء",
+    "path": "backgrounds/purple_nebula.jpg",
+    "bytes": 388840
+   },
+   {
+    "label": "بحر — موجات فيروزية",
+    "path": "backgrounds/ocean_waves.jpg",
+    "bytes": 409647
+   },
+   {
+    "label": "فيروزي — هندسة إسلامية",
+    "path": "backgrounds/teal_geometry.jpg",
+    "bytes": 459475
+   },
+   {
+    "label": "عنابي — زخرفة كلاسيكية",
+    "path": "backgrounds/burgundy_damask.jpg",
+    "bytes": 416638
+   },
+   {
+    "label": "رملي تراثي — فاتح",
+    "path": "backgrounds/sand_heritage.jpg",
+    "bytes": 391785
+   },
+   {
+    "label": "رخام أبيض وذهبي — فاتح",
+    "path": "backgrounds/white_marble.jpg",
+    "bytes": 352558
+   },
+   {
+    "label": "وردي — تدرج ناعم",
+    "path": "backgrounds/rose_gradient.jpg",
+    "bytes": 350580
+   },
+   {
+    "label": "غروب — نخيل",
+    "path": "backgrounds/sunset_palms.jpg",
+    "bytes": 377390
+   },
+   {
+    "label": "جبال — فجر وردي",
+    "path": "backgrounds/mountains_dawn.jpg",
+    "bytes": 344719
+   },
+   {
+    "label": "غابة — صنوبر وضباب",
+    "path": "backgrounds/forest_mist.jpg",
+    "bytes": 338289
+   },
+   {
+    "label": "شفق قطبي — سماء ليلية",
+    "path": "backgrounds/aurora.jpg",
+    "bytes": 354185
+   },
+   {
+    "label": "كوفي هندسي — أزرق وذهبي",
+    "path": "backgrounds/geometric_kufi.jpg",
+    "bytes": 437388
+   },
+   {
+    "label": "بلاط أندلسي — زليج",
+    "path": "backgrounds/andalusian_tiles.jpg",
+    "bytes": 475661
+   },
+   {
+    "label": "قهوة — بني دافئ",
+    "path": "backgrounds/coffee_warm.jpg",
+    "bytes": 341039
+   },
+   {
+    "label": "فحمي وذهبي — فاخر",
+    "path": "backgrounds/charcoal_gold.jpg",
+    "bytes": 403455
+   },
+   {
+    "label": "سماء — غيوم وشمس",
+    "path": "backgrounds/sky_clouds.jpg",
+    "bytes": 338452
+   },
+   {
+    "label": "تلال لافندر — بنفسجي",
+    "path": "backgrounds/lavender_hills.jpg",
+    "bytes": 376162
+   },
+   {
+    "label": "سجادة حمراء — احتفال",
+    "path": "backgrounds/red_carpet.jpg",
+    "bytes": 423603
+   },
+   {
+    "label": "احتفال — قصاصات ملونة",
+    "path": "backgrounds/celebration_confetti.jpg",
+    "bytes": 492572
+   },
+   {
+    "label": "سبورة — طباشير أخضر",
+    "path": "backgrounds/chalkboard.jpg",
+    "bytes": 332173
+   },
+   {
+    "label": "دفتر مسطر — فاتح",
+    "path": "backgrounds/notebook.jpg",
+    "bytes": 241541
+   },
+   {
+    "label": "مسرح — أضواء كاشفة",
+    "path": "backgrounds/stage_spotlights.jpg",
+    "bytes": 334708
+   },
+   {
+    "label": "اليمن — مدرجات وبيوت برجية",
+    "path": "backgrounds/yemen_terraces.jpg",
+    "bytes": 372834
+   }
+  ],
+  "effects": [
+   {
+    "label": "قصاصات احتفال",
+    "path": "effects/confetti.png",
+    "mode": "fall",
+    "bytes": 54190
+   },
+   {
+    "label": "قلوب متطايرة",
+    "path": "effects/hearts.png",
+    "mode": "fall",
+    "bytes": 35551
+   },
+   {
+    "label": "نجوم ذهبية",
+    "path": "effects/stars.png",
+    "mode": "fall",
+    "bytes": 39668
+   },
+   {
+    "label": "ألعاب نارية",
+    "path": "effects/fireworks.png",
+    "mode": "pulse",
+    "bytes": 62987
+   },
+   {
+    "label": "فقاعات صابون",
+    "path": "effects/bubbles.png",
+    "mode": "fall",
+    "bytes": 61551
+   },
+   {
+    "label": "ثلج متساقط",
+    "path": "effects/snow.png",
+    "mode": "fall",
+    "bytes": 45702
+   },
+   {
+    "label": "بتلات ورد",
+    "path": "effects/petals.png",
+    "mode": "fall",
+    "bytes": 40128
+   },
+   {
+    "label": "بريق ولمعان",
+    "path": "effects/sparkles.png",
+    "mode": "pulse",
+    "bytes": 40049
+   },
+   {
+    "label": "بالونات ملونة",
+    "path": "effects/balloons.png",
+    "mode": "fall",
+    "bytes": 31821
+   },
+   {
+    "label": "أعلام زينة علوية",
+    "path": "effects/bunting.png",
+    "mode": "static",
+    "bytes": 18442
+   },
+   {
+    "label": "إطار ذهبي مزخرف",
+    "path": "effects/golden_frame.png",
+    "mode": "static",
+    "bytes": 15830
+   },
+   {
+    "label": "أشعة ذهبية من الزوايا",
+    "path": "effects/corner_rays.png",
+    "mode": "pulse",
+    "bytes": 22158
+   }
+  ],
+  "sounds": [
+   {
+    "label": "جرس تنبيه",
+    "path": "sounds/ding.wav",
+    "loop": false,
+    "bytes": 39734
+   },
+   {
+    "label": "نجاح — نغمات صاعدة",
+    "path": "sounds/success.wav",
+    "loop": false,
+    "bytes": 31796
+   },
+   {
+    "label": "إجابة صحيحة",
+    "path": "sounds/correct.wav",
+    "loop": false,
+    "bytes": 14156
+   },
+   {
+    "label": "إجابة خاطئة",
+    "path": "sounds/wrong.wav",
+    "loop": false,
+    "bytes": 24298
+   },
+   {
+    "label": "طنين فشل",
+    "path": "sounds/fail_buzz.wav",
+    "loop": false,
+    "bytes": 35324
+   },
+   {
+    "label": "فرقعة خفيفة",
+    "path": "sounds/pop.wav",
+    "loop": false,
+    "bytes": 7100
+   },
+   {
+    "label": "هبّة هواء",
+    "path": "sounds/whoosh.wav",
+    "loop": false,
+    "bytes": 30912
+   },
+   {
+    "label": "عملة ذهبية",
+    "path": "sounds/coin.wav",
+    "loop": false,
+    "bytes": 14594
+   },
+   {
+    "label": "إشعار لطيف",
+    "path": "sounds/notification.wav",
+    "loop": false,
+    "bytes": 12392
+   },
+   {
+    "label": "صفارة عدّاد",
+    "path": "sounds/countdown_beep.wav",
+    "loop": false,
+    "bytes": 12392
+   },
+   {
+    "label": "صفارة انتهاء الوقت",
+    "path": "sounds/final_beep.wav",
+    "loop": false,
+    "bytes": 35324
+   },
+   {
+    "label": "جرس كبير",
+    "path": "sounds/bell.wav",
+    "loop": false,
+    "bytes": 97064
+   },
+   {
+    "label": "نبض قلب",
+    "path": "sounds/heartbeat.wav",
+    "loop": false,
+    "bytes": 34882
+   },
+   {
+    "label": "صوت كاميرا",
+    "path": "sounds/camera_shutter.wav",
+    "loop": false,
+    "bytes": 7540
+   },
+   {
+    "label": "آلة كاتبة",
+    "path": "sounds/typewriter.wav",
+    "loop": false,
+    "bytes": 70604
+   },
+   {
+    "label": "تصفيق جمهور",
+    "path": "sounds/applause.wav",
+    "loop": false,
+    "bytes": 141164
+   },
+   {
+    "label": "هتاف حماس",
+    "path": "sounds/cheer.wav",
+    "loop": false,
+    "bytes": 114704
+   },
+   {
+    "label": "قرع طبول تشويقي",
+    "path": "sounds/drum_roll.wav",
+    "loop": false,
+    "bytes": 130136
+   },
+   {
+    "label": "Fanfare — إعلان فائز",
+    "path": "sounds/fanfare.wav",
+    "loop": false,
+    "bytes": 74124
+   },
+   {
+    "label": "بريق سحري",
+    "path": "sounds/magic_sparkle.wav",
+    "loop": false,
+    "bytes": 34436
+   },
+   {
+    "label": "مطر هادئ — حلقة",
+    "path": "sounds/rain_loop.wav",
+    "loop": true,
+    "bytes": 441044
+   },
+   {
+    "label": "أمواج بحر — حلقة",
+    "path": "sounds/ocean_loop.wav",
+    "loop": true,
+    "bytes": 529244
+   },
+   {
+    "label": "رياح خفيفة — حلقة",
+    "path": "sounds/wind_loop.wav",
+    "loop": true,
+    "bytes": 441044
+   },
+   {
+    "label": "عصافير صباح — حلقة",
+    "path": "sounds/birds_morning.wav",
+    "loop": true,
+    "bytes": 441044
+   },
+   {
+    "label": "عود — مقام حجاز (مولّد)",
+    "path": "sounds/oud_hijaz.wav",
+    "loop": true,
+    "bytes": 575990
+   },
+   {
+    "label": "بيانو هادئ (مولّد)",
+    "path": "sounds/piano_calm.wav",
+    "loop": true,
+    "bytes": 661544
+   },
+   {
+    "label": "ناي — حجاز (مولّد)",
+    "path": "sounds/ney_flute.wav",
+    "loop": true,
+    "bytes": 529244
+   },
+   {
+    "label": "إيقاع دف — حلقة",
+    "path": "sounds/daf_rhythm.wav",
+    "loop": true,
+    "bytes": 352844
+   }
+  ],
+  "scenes": [
+   {
+    "label": "مشهد: ترحيب بالبث",
+    "path": "bundled/scenes/welcome.json",
+    "bytes": 2114
+   },
+   {
+    "label": "مشهد: ليلة أسئلة",
+    "path": "bundled/scenes/quiz_night.json",
+    "bytes": 1713
+   },
+   {
+    "label": "مشهد: رمضان كريم",
+    "path": "bundled/scenes/ramadan.json",
+    "bytes": 2106
+   },
+   {
+    "label": "مشهد: درس تعليمي",
+    "path": "bundled/scenes/lesson.json",
+    "bytes": 2100
+   },
+   {
+    "label": "مشهد: عرض منتج",
+    "path": "bundled/scenes/product.json",
+    "bytes": 2165
+   },
+   {
+    "label": "مشهد: حكاية قبل النوم",
+    "path": "bundled/scenes/story.json",
+    "bytes": 1748
+   },
+   {
+    "label": "مشهد: مباراة ونتائج",
+    "path": "bundled/scenes/sports.json",
+    "bytes": 2110
+   },
+   {
+    "label": "مشهد: تهنئة عيد",
+    "path": "bundled/scenes/eid.json",
+    "bytes": 1779
+   }
+  ],
+  "quiz": [
+   {
+    "label": "أسئلة: ثقافة عامة",
+    "path": "bundled/quiz/general.json",
+    "bytes": 2460
+   },
+   {
+    "label": "أسئلة: اليمن",
+    "path": "bundled/quiz/yemen.json",
+    "bytes": 2732
+   },
+   {
+    "label": "أسئلة: علوم",
+    "path": "bundled/quiz/science.json",
+    "bytes": 2659
+   },
+   {
+    "label": "أسئلة: تاريخ",
+    "path": "bundled/quiz/history.json",
+    "bytes": 2764
+   },
+   {
+    "label": "أسئلة: جغرافيا",
+    "path": "bundled/quiz/geography.json",
+    "bytes": 2612
+   },
+   {
+    "label": "أسئلة: أطفال",
+    "path": "bundled/quiz/kids.json",
+    "bytes": 2260
+   }
+  ],
+  "phrases": [
+   {
+    "label": "عبارات: ترحيب",
+    "path": "bundled/phrases/welcome.json",
+    "bytes": 688
+   },
+   {
+    "label": "عبارات: شكر وداعمين",
+    "path": "bundled/phrases/thanks.json",
+    "bytes": 594
+   },
+   {
+    "label": "عبارات: تفاعل وأسئلة",
+    "path": "bundled/phrases/engagement.json",
+    "bytes": 633
+   },
+   {
+    "label": "عبارات: ختام ووداع",
+    "path": "bundled/phrases/closing.json",
+    "bytes": 659
+   },
+   {
+    "label": "عبارات: رمضان",
+    "path": "bundled/phrases/ramadan.json",
+    "bytes": 625
+   },
+   {
+    "label": "عبارات: تحفيز وحكم",
+    "path": "bundled/phrases/motivational.json",
+    "bytes": 618
+   }
+  ],
+  "python": [
+   {
+    "label": "Python: مرحبا بالعالم",
+    "path": "bundled/python/hello.py",
+    "bytes": 170
+   },
+   {
+    "label": "Python: جدول الضرب",
+    "path": "bundled/python/multiplication.py",
+    "bytes": 95
+   },
+   {
+    "label": "Python: متتالية فيبوناتشي",
+    "path": "bundled/python/fibonacci.py",
+    "bytes": 114
+   },
+   {
+    "label": "Python: هرم النجوم",
+    "path": "bundled/python/stars_pattern.py",
+    "bytes": 98
+   },
+   {
+    "label": "Python: عد تنازلي",
+    "path": "bundled/python/countdown.py",
+    "bytes": 101
+   },
+   {
+    "label": "Python: حساب نقاط مسابقة",
+    "path": "bundled/python/quiz_score.py",
+    "bytes": 305
+   },
+   {
+    "label": "Python: عدّ كلمات عربية",
+    "path": "bundled/python/word_count.py",
+    "bytes": 206
+   },
+   {
+    "label": "Python: رمي النرد",
+    "path": "bundled/python/dice.py",
+    "bytes": 150
+   },
+   {
+    "label": "Python: الأعداد الأولية",
+    "path": "bundled/python/primes.py",
+    "bytes": 267
+   },
+   {
+    "label": "Python: مساحات هندسية",
+    "path": "bundled/python/geometry.py",
+    "bytes": 222
+   },
+   {
+    "label": "Python: عجلة الأسماء",
+    "path": "bundled/python/names_wheel.py",
+    "bytes": 208
+   },
+   {
+    "label": "Python: زوجي وفردي",
+    "path": "bundled/python/even_odd.py",
+    "bytes": 259
+   }
+  ],
+  "templates": [
+   {
+    "label": "قالب: إفطار رمضان",
+    "path": "bundled/templates/ramadan_iftar.json",
+    "bytes": 1624
+   },
+   {
+    "label": "قالب: معايدة",
+    "path": "bundled/templates/eid_greeting.json",
+    "bytes": 1315
+   },
+   {
+    "label": "قالب: زفاف",
+    "path": "bundled/templates/wedding.json",
+    "bytes": 1260
+   },
+   {
+    "label": "قالب: تخرج",
+    "path": "bundled/templates/graduation.json",
+    "bytes": 1205
+   },
+   {
+    "label": "قالب: تخفيضات",
+    "path": "bundled/templates/sale.json",
+    "bytes": 1632
+   },
+   {
+    "label": "قالب: منتج جديد",
+    "path": "bundled/templates/new_product.json",
+    "bytes": 1215
+   },
+   {
+    "label": "قالب: درس رياضيات",
+    "path": "bundled/templates/lesson_math.json",
+    "bytes": 1575
+   },
+   {
+    "label": "قالب: درس عربي",
+    "path": "bundled/templates/lesson_arabic.json",
+    "bytes": 1285
+   },
+   {
+    "label": "قالب: كرة قدم",
+    "path": "bundled/templates/football.json",
+    "bytes": 1667
+   },
+   {
+    "label": "قالب: طبخ",
+    "path": "bundled/templates/cooking.json",
+    "bytes": 1265
+   },
+   {
+    "label": "قالب: سفر وسياحة",
+    "path": "bundled/templates/travel.json",
+    "bytes": 1238
+   },
+   {
+    "label": "قالب: عمل خيري",
+    "path": "bundled/templates/charity.json",
+    "bytes": 1270
+   }
+  ]
+ }
+}
